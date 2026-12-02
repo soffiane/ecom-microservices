@@ -125,4 +125,21 @@ class GlobalExceptionHandlerTest {
                 .andExpect(status().isNotFound())
                 .andExpect(content().string("User not found"));
     }
+
+    @Test
+    void shouldReturnServiceUnavailableWhenRemoteServiceUnavailableExceptionThrown() throws Exception {
+        //given
+        doThrow(new RemoteServiceUnavailableException("A remote service is unavailable, please retry later"))
+                .when(cartService).addToCart(eq("10"), any(CartItemRequest.class));
+
+        //when //then
+        mockMvc.perform(post("/api/v1/cart")
+                        .header("X-User-ID", "10")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"productId": 100, "quantity": 2}
+                                """))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(content().string("A remote service is unavailable, please retry later"));
+    }
 }

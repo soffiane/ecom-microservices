@@ -8,19 +8,26 @@ import com.ecommerce.order.dto.UserResponse;
 import com.ecommerce.order.exception.CartItemNotFoundException;
 import com.ecommerce.order.exception.OutOfStockException;
 import com.ecommerce.order.exception.ProductNotFoundException;
+import com.ecommerce.order.exception.RemoteServiceUnavailableException;
 import com.ecommerce.order.exception.UserNotFoundException;
 import com.ecommerce.order.repository.CartItemRepository;
 import com.ecommerce.order.users.UserClient;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
+import io.github.resilience4j.retry.annotation.Retry;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.ResourceAccessException;
 
 import java.util.List;
 import java.util.Optional;
 
 @Service
 @RequiredArgsConstructor
+@Slf4j
 public class CartServiceImpl implements CartService {
 
     private final ProductClient productClient;
@@ -30,7 +37,13 @@ public class CartServiceImpl implements CartService {
 
     @Override
     @Transactional
+    // ordre resilience4j : Retry( CircuitBreaker( méthode ) ). Le fallback est porté par le retry (extérieur) : sur le
+    // circuit breaker, il transformerait l'erreur réseau avant que le retry la voie, et il n'y aurait qu'une tentative.
+    @CircuitBreaker(name = "productService")
+    @Retry(name = "retryBreaker", fallbackMethod = "addToCartFallback")
     public void addToCart(String userId, CartItemRequest cartItemRequest) {
+        // une ligne par tentative : les retries sont visibles dans les logs
+        log.info("Adding product {} to cart of user {}", cartItemRequest.getProductId(), userId);
         findActiveProduct(cartItemRequest.getProductId()).ifPresentOrElse(product -> {
             if (product.getStock() < cartItemRequest.getQuantity()) {
                 throw new OutOfStockException("Article is out of stock");
@@ -55,6 +68,20 @@ public class CartServiceImpl implements CartService {
         }, () -> {
             throw new ProductNotFoundException("Product not found");
         });
+    }
+
+    // Fallbacks choisis par resilience4j selon le type de l'exception : les erreurs métier (produit/utilisateur
+    // introuvable, stock insuffisant) ne correspondent à aucun et remontent telles quelles (404/400).
+    // Un fallback doit relancer : s'il se termine normalement, l'ajout est considéré réussi (201) alors que rien n'est enregistré.
+    private void addToCartFallback(String userId, CartItemRequest cartItemRequest, ResourceAccessException e) {
+        log.error("Error adding product {} to cart of user {}: remote service unreachable", cartItemRequest.getProductId(), userId, e);
+        throw new RemoteServiceUnavailableException("A remote service is unavailable, please retry later", e);
+    }
+
+    // circuit ouvert : pas d'appel distant, pas de retry (hors retryExceptions)
+    private void addToCartFallback(String userId, CartItemRequest cartItemRequest, CallNotPermittedException e) {
+        log.error("Error adding product {} to cart of user {}: circuit breaker open", cartItemRequest.getProductId(), userId, e);
+        throw new RemoteServiceUnavailableException("A remote service is unavailable, please retry later", e);
     }
 
     // product-service renvoie aussi les produits inactifs : on les traite comme introuvables

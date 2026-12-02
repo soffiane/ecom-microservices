@@ -19,6 +19,9 @@ public class SecurityConfig {
             .authorizeHttpRequests(auth -> auth
                 .requestMatchers("/h2-console/**").permitAll()
                 .requestMatchers("/api/v1/**").permitAll()
+                // /error public : sinon une exception non gérée (500) ou un chemin inconnu (404), forwardés
+                // vers /error par le conteneur, sont bloqués par Spring Security et renvoyés en 403
+                .requestMatchers("/error").permitAll()
                 .requestMatchers("/actuator/**").permitAll()
                 .requestMatchers("/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html").permitAll()
                 .anyRequest().authenticated()

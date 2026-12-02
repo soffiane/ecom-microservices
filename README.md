@@ -111,7 +111,12 @@ Les prix stockés sont **unitaires** ; les totaux sont calculés `prix × quanti
 - Un builder `RestClient` `@Primary` non load-balancé est déclaré à part : sans lui le client Eureka utiliserait le builder load-balancé et ne pourrait pas s'enregistrer.
 - Un 404 distant (`HttpClientErrorException.NotFound`) est converti en « introuvable » ; les autres erreurs distantes remontent en 500.
 - `@LoadBalanced` ne répartit que les appels **sortants** d'order.
-- Pas de timeout, retry ni circuit breaker pour l'instant.
+- Pas de timeout sur ces clients.
+- **Retry + circuit breaker (Resilience4j)** sur `addToCart` : `@CircuitBreaker(name = "productService")` et `@Retry(name = "retryBreaker", fallbackMethod = "addToCartFallback")`, configurés dans `config/order-service.yml`. Le circuit breaker (`productService`) a une fenêtre de 10 appels, s'ouvre à 50 % d'échecs à partir de 5 appels, reste ouvert 10 s puis autorise 3 appels d'essai ; il ignore les erreurs métier (`ignoreExceptions`). Le retry (`retryBreaker`) fait 3 tentatives espacées d'1 s, **uniquement sur les erreurs réseau** (`retryExceptions: ResourceAccessException`). Si user-service ou product-service est injoignable après les 3 tentatives, ou si le circuit est ouvert (`CallNotPermittedException`, ni appel ni retry), le fallback logue l'erreur et renvoie **503** « A remote service is unavailable, please retry later ». Les erreurs métier ne sont ni réessayées, ni converties, ni comptées par le circuit breaker : elles gardent leur statut (404 produit/utilisateur introuvable, 400 stock insuffisant). Détails dans le chapitre Tolérance aux pannes.
+  - Le fallback doit **relancer une exception** : s'il se termine normalement, l'ajout est considéré réussi (201) alors que rien n'est enregistré.
+  - Un fallback par type d'exception technique, jamais `Exception` : sinon il intercepte aussi les erreurs métier (produit introuvable → 201).
+- **État des circuit breakers : non visible.** resilience4j 2.3.0 est écrit pour l'API health de Spring Boot 3, son indicateur ne se charge pas en Boot 4 : `/actuator/health` n'a pas d'entrée `circuitBreakers` (`registerHealthIndicator` et `management.health.circuitbreakers.enabled` sont sans effet). Un `HealthIndicator` maison et un logger d'événements avaient été écrits puis retirés ; resilience4j ne logue rien par lui-même. Seul le fallback logue en ERROR.
+- **Seul `addToCart` (`POST /api/v1/cart`) est protégé** : passer une commande, lire ou vider le panier appellent aussi user-service mais ne sont pas comptés.
 
 ![img_2.png](img_2.png)
 
@@ -140,9 +145,10 @@ Un **point d'entrée unique** placé devant les microservices. Le client ne conn
 | Routage des requêtes | ✅ routes par chemin vers product, user, order et Eureka |
 | Load balancing | ✅ `lb://<SERVICE>` : instances résolues via Eureka |
 | Transformation requête/réponse | ✅ réécriture de chemin (`RewritePath`, `SetPath`) |
+| Circuit breaker | ✅ routes product, user, order et `/eureka/main` : `gatewayBreaker`, fallback 503 (`FallbackController`) |
 | Traces distribuées | ✅ via Zipkin, échantillonnage à 100 % |
 | Authentification / autorisation | ⏳ `JwtAuthFilter` écrit mais désactivé, validation du JWT à faire |
-| Rate limiting | ❌ (`RequestRateLimiter` de Spring Cloud Gateway, qui nécessite Redis) |
+| Rate limiting | ✅ route product : `RequestRateLimiter` + `RedisRateLimiter` (1 requête/s), Redis requis (voir Tolérance aux pannes) |
 | Agrégation de données de plusieurs services | ❌ |
 
 Les **filtres** interceptent les requêtes entrantes et les réponses :
@@ -152,6 +158,8 @@ Les **filtres** interceptent les requêtes entrantes et les réponses :
 
 `LoggingFilter` et `JwtAuthFilter` sont dans `gateway/filter/`, désactivés (`@Component` commenté).
 
+## Comparaison entre configuration yml et code java
+![routes yml vs java code.png](../../routes%20yml%20vs%20java%20code.png)
 ### Mise en place dans ce projet
 - Module `gateway/` : Spring Cloud Gateway **server WebFlux** (réactif, Netty) sur le port **8080**. Spring Boot 4.2.0, contre 4.1.2 pour les autres modules.
 - **Configuration dans le config-server** (`config-server/src/main/resources/config/gateway.yml`), plus pratique : le `application.yaml` local ne contient que le nom et `spring.config.import`. Pour voir la configuration servie : http://localhost:8888/gateway/default.
@@ -170,17 +178,22 @@ Les **filtres** interceptent les requêtes entrantes et les réponses :
 
   Exemple : `GET http://localhost:8080/products/12` → `GET /api/v1/products/12` sur une instance de product-service. Les chemins `/api/v1/...` ne sont pas routés par la gateway.
 - **Traces** : la gateway est échantillonnée à 100 %, car sa décision d'échantillonnage est propagée aux services. La propagation de la trace vers les services nécessite `spring-boot-starter-actuator` dans la gateway.
-- **Tests** : `GatewayConfigTest` charge les routes depuis le `gateway.yml` du config-server (sans config-server démarré) et vérifie, pour chaque chemin public, la route choisie et le chemin transmis.
+- **Circuit breaker** sur les routes product, user, order et `/eureka/main` (`gatewayBreaker`, Resilience4j réactif, réglages dans `gateway.yml`) : si le service ne répond pas (connexion refusée, délai dépassé) ou si le circuit est ouvert, la requête est redirigée vers `/<service>/fallback` (`FallbackController`), qui renvoie **503** « Order service is down. Please try again later. » (ou Product, User, Eureka). Une réponse 5xx du service n'est pas interceptée : le 503 d'order est transmis tel quel.
+  - Le fallback accepte **toutes les méthodes** (`@RequestMapping`) : `forward:` conserve la méthode d'origine, et un `@GetMapping` répondait **405** à un `POST /cart`. Couvert par `FallbackControllerTest`.
+  - **Retry** sur la route product : 3 nouvelles tentatives (GET et POST) en cas de connexion refusée, de délai dépassé ou de réponse 5xx. **L'ordre des filtres compte** : ils s'exécutent dans l'ordre de déclaration et chacun enveloppe les suivants. Sur la route product : rate limiter, circuit breaker, retry, réécriture. `.circuitBreaker(...)` doit être déclaré **avant** `.retry(...)`. Dans l'ordre inverse, le circuit breaker attrape le premier échec et renvoie le fallback sans aucun retry. Dans le bon ordre : 4 tentatives, puis un seul échec compté par le circuit breaker et le fallback 503. Couvert par `GatewayConfigTest`.
+  - **Rate limiter** sur la route product, déclaré **en premier** : un seul jeton par requête client. Placé après le retry, chaque tentative consommerait un jeton et, product en panne, la 2e tentative recevrait 429 au lieu du fallback 503. La clé est l'IP du client (`getHostString()`, sans résolution DNS inverse qui bloquerait le thread Netty) ; sans adresse, pas de clé et la requête est refusée (403).
+  - Limites : une seule instance de circuit breaker pour toutes les routes (product en panne peut ouvrir le circuit et couper aussi `/cart` ou `/users`) ; délai maximal par défaut d'1 s par requête, retries compris ; un retry sur `POST` peut créer un doublon si la requête est arrivée mais que la réponse s'est perdue.
+- **Tests** : `GatewayConfigTest` charge les routes Java de `GatewayConfig` (sans config-server ni Eureka) et fait passer chaque requête par la chaîne de filtres de sa route. Il vérifie, pour chaque chemin public, la route choisie et le chemin transmis, que les chemins `/api/v1/...` ne sont pas routés, que la route product répond **429** quand le quota est dépassé, et que product en panne donne 4 tentatives, un seul jeton consommé et le fallback 503 (le `RedisRateLimiter` est simulé : pas besoin de Redis).
 
 ### Routes en YAML ou en Java
 Les deux syntaxes sont équivalentes, mais il ne faut **en garder qu'une active** :
-- **YAML** (`spring.cloud.gateway.server.webflux.routes`) : **utilisé ici**. La configuration est centralisée dans le config-server et modifiable sans recompiler.
-- **Java** (bean `RouteLocator` construit avec `RouteLocatorBuilder`) : typé et plus souple, par exemple pour des prédicats ou filtres sur mesure. Version conservée dans `gateway/config/GatewayConfig`, désactivée (`@Configuration` et `@Bean` commentés).
+- **YAML** (`spring.cloud.gateway.server.webflux.routes`) : la configuration est centralisée dans le config-server et modifiable sans recompiler. Version conservée en commentaire dans `gateway.yml`.
+- **Java** (bean `RouteLocator` construit avec `RouteLocatorBuilder`) : typé et plus souple, par exemple pour des prédicats ou filtres sur mesure. **Utilisé ici** : `gateway/config/GatewayConfig`.
 
 ### Filtre RewritePath
 Il permet d'exposer un chemin différent du vrai endpoint du service, par exemple `/products` au lieu de `/api/v1/products`.
 
-En YAML (version active, `gateway.yml`) :
+En YAML (`gateway.yml`, en commentaire) :
 ```yaml
 spring:
   cloud:
@@ -196,19 +209,25 @@ spring:
                 - "RewritePath=/users(?<segment>/?.*), /api/v1/users${segment}"
 ```
 
-En Java (`GatewayConfig`, désactivé) :
+En Java (version active, `GatewayConfig`) :
 ```java
 builder.routes()
         .route("product-service", r -> r.path("/products/**")
-                .filters(f -> f.rewritePath("/products(?<segment>/?.*)", "/api/v1/products${segment}"))
+                .filters(f -> f
+                        .requestRateLimiter(config -> config.setKeyResolver(keyResolver()).setRateLimiter(redisRateLimiter()))
+                        .circuitBreaker(c -> c.setName("gatewayBreaker").setFallbackUri("forward:/products/fallback"))
+                        .retry(retryConfig -> retryConfig.setRetries(3).setMethods(HttpMethod.GET, HttpMethod.POST))
+                        .rewritePath("/products(?<segment>/?.*)", "/api/v1/products${segment}"))
                 .uri("lb://PRODUCT-SERVICE"))
         .build();
 ```
 
 Points d'attention :
-- **Le prédicat `Path` porte sur le chemin public** (`/products/**`), pas sur le chemin du service : une requête sur `/products` ne correspondrait jamais à `Path=/api/v1/products/**`.
+- **Le prédicat `Path` porte sur le chemin public** (`/products/**`), pas sur le chemin du service. Avec `Path=/api/v1/products/**` :
+  - `/products/12` ne correspond à aucune route : 404 renvoyé par la gateway ;
+  - `/api/v1/products/12` est réécrit **en double** en `/api/v1/api/v1/products/12` (404 du service), car la regex n'est pas ancrée : `/products/12` est trouvé à l'intérieur du chemin.
 - **Le `/` doit être dans le groupe capturé** : `/products(?<segment>/?.*)`. Avec `/products/(?<segment>/?.*)` :
-  - `/products` n'est pas réécrit et arrive tel quel au service. Il répond **403**, car un chemin inconnu part sur `/error`, qui n'est pas en `permitAll` ;
+  - `/products` n'est pas réécrit et arrive tel quel au service. Il répond **404** (et répondait 403 tant que `/error` n'était pas en `permitAll` dans le `SecurityConfig` des services) ;
   - `/products/12` devient `/api/v1/products12`.
 - En YAML, la valeur du filtre est entre guillemets, avec la regex et le remplacement séparés par une virgule.
 
@@ -217,6 +236,64 @@ Points d'attention :
 - **BFF (Backend for Frontend)** : une gateway par type de client (web, mobile, partenaires…), car leurs besoins ne sont pas les mêmes. Chaque réponse est optimisée pour le client qui la reçoit : champs utiles, taille, format.
 - **Aggregation Gateway** : la gateway appelle plusieurs microservices et agrège leurs réponses en un seul message renvoyé au front. Exemple : une page commande avec le détail de l'utilisateur et des produits. Cela évite au client plusieurs allers-retours.
 - **Gateway Offloading** : on déporte dans la gateway les préoccupations transverses (authentification, TLS, rate limiting, logs, traces) pour que les services n'aient pas à les implémenter.
+
+## Tolérance aux pannes (fault tolerance)
+
+### Pourquoi ?
+Une application doit continuer à fonctionner, même en mode dégradé, quand une de ses parties a un problème. C'est particulièrement important avec des microservices, où chaque requête traverse plusieurs services et le réseau :
+- **Isolation des pannes** : une panne ne doit pas se propager en cascade aux autres services. Par exemple, order ne doit pas tomber parce que user-service est arrêté.
+- **Latence réseau** : chaque appel entre services passe par le réseau, qui peut être lent ou coupé.
+- **Déploiements** : un service redémarre ou est mis à jour pendant que les autres continuent à l'appeler.
+- **Complexité accrue** : plus il y a de services et d'appels, plus il y a de points de défaillance possibles.
+- **Élasticité** : des instances apparaissent et disparaissent selon la charge, et un appel peut tomber sur une instance qui vient de s'arrêter.
+- **Pannes externes** : une API tierce (paiement, mail…) peut être indisponible sans que l'on puisse agir dessus.
+
+### Types de pannes et parades
+
+| Panne | Exemples | Parades |
+|---|---|---|
+| **Réseau** | mauvaise connexion, trafic saturé, panne matérielle | **retry** (réessayer un nombre limité de fois avant d'abandonner), **timeout** (ne pas attendre indéfiniment : abandonner après 3 à 5 s avec un message d'erreur clair), **fallback** (réponse de repli du type « le service est indisponible, veuillez réessayer ultérieurement ») |
+| **Service indisponible** | un microservice plante | **circuit breaker** (on « débranche » le service en panne et on arrête de l'appeler), **load balancing** (plusieurs instances, appels envoyés aux instances en marche), **service discovery** (Eureka ne garde que les instances qui envoient leur heartbeat) |
+| **Latence élevée** | trop de requêtes sur l'API, base de données lente, API externe lente | **cache** (Redis, Hazelcast : garder les données souvent lues pour soulager la base et réduire le temps de réponse), **traitement asynchrone** (envoyer le travail dans une file Kafka/RabbitMQ et le traiter en tâche de fond au lieu de faire attendre l'utilisateur), **timeout + fallback** (couper un appel trop lent et renvoyer une réponse par défaut, par exemple une liste de produits en cache) |
+
+### Resilience4j
+Bibliothèque de résilience : elle permet à l'application de se rétablir rapidement après un problème. Elle s'intègre à Spring Boot (annotations, configuration YAML, métriques Actuator/Micrometer) et repose sur la programmation fonctionnelle : chaque mécanisme « décore » un appel (`Supplier`, `Function`…), et les décorateurs se combinent. Elle a pris la suite de **Netflix Hystrix**, qui est en maintenance depuis 2018.
+
+Modules :
+- **Retry** : réessaie un appel en échec. C'est utile pour les erreurs passagères (réseau instable, service momentanément surchargé), mais à éviter quand la panne dure ou est définitive : on ne fait qu'ajouter de la charge et de l'attente. Il faut aussi éviter de réessayer une opération non idempotente (un `POST` peut créer un doublon).
+- **Circuit breaker** : un interrupteur devant le service appelé.
+  - États :
+    - `CLOSED` : les appels passent, et les échecs sont comptés sur une fenêtre glissante.
+    - `OPEN` : au-delà du seuil d'échecs, le circuit s'ouvre et plus aucun appel ne part ; l'appelant reçoit une `CallNotPermittedException`.
+    - `HALF_OPEN` : après un délai, quelques appels d'essai sont autorisés. S'ils réussissent, le circuit se referme, sinon il se rouvre.
+  - États spéciaux : `DISABLED` (toujours passant, sans comptage), `FORCED_OPEN` (toujours ouvert) et `METRICS_ONLY` (toujours passant, mais les métriques sont calculées).
+- **Rate limiter** : limite le nombre d'appels par période. Il sert à se protéger du trafic excessif ou d'un DDoS, à freiner le web scraping et les attaques par force brute sur le login.
+- **Bulkhead** : cloisonne les ressources (nombre d'appels simultanés par sémaphore, ou pool de threads dédié). Un composant lent ne peut pas épuiser les threads et bloquer les autres.
+- **Time limiter** : impose un délai maximal à un appel asynchrone ou réactif.
+- **Fallback** et **dégradation gracieuse** : quand un mécanisme coupe l'appel, on renvoie une réponse de repli (message d'erreur clair, données par défaut ou en cache) plutôt qu'une erreur brute.
+
+Les tests de charge (rafales de requêtes sur un endpoint limité, par exemple) se font avec **Apache JMeter**.
+
+### Mise en place dans ce projet
+
+| Mécanisme | Où | Réglages | Comportement |
+|---|---|---|---|
+| Circuit breaker | **gateway** : routes product, user, order et `/eureka/main` | `gatewayBreaker` dans `gateway.yml` : fenêtre de 10 appels, ouverture à 50 % d'échecs à partir de 5 appels, 10 s ouvert, 3 appels d'essai | connexion refusée, délai dépassé (1 s par défaut) ou circuit ouvert → `forward:/<service>/fallback` → **503** (`FallbackController`) |
+| Retry | **gateway** : route product | `.retry(...)` : 3 nouvelles tentatives, GET et POST | sur connexion refusée, délai dépassé ou 5xx ; le circuit breaker est déclaré avant le retry et ne compte donc qu'un échec après les 4 tentatives (voir le chapitre API Gateway) |
+| Rate limiter | **gateway** : route product | `RequestRateLimiter` + `RedisRateLimiter(1, 1, 1)` : 1 requête par seconde, rafale de 1, clé = IP du client (`KeyResolver`) ; premier filtre de la route | requête refusée → **429 Too Many Requests** ; compteurs stockés dans **Redis** |
+| Circuit breaker | **order** : `CartServiceImpl.addToCart` | `productService` dans `order-service.yml` (mêmes valeurs que la gateway) | `@CircuitBreaker` **sans fallback**, enveloppé par le retry ci-dessous ; circuit ouvert → `CallNotPermittedException` → fallback du retry → **503** immédiat, sans appel distant. Les erreurs métier sont ignorées (`ignoreExceptions`) : quelques 404 ne peuvent pas ouvrir le circuit pour tout le monde. État non visible dans `/actuator/health` (resilience4j 2.3.0 incompatible avec l'API health de Boot 4) |
+| Retry | **order** : `CartServiceImpl.addToCart` | `@Retry(name = "retryBreaker", fallbackMethod = "addToCartFallback")` : `maxAttempts: 3`, `waitDuration: 1s`, `retryExceptions: ResourceAccessException` | erreur réseau : 3 tentatives espacées d'1 s, puis fallback → **503** ; erreur métier : un seul appel, 404/400 ; chaque tentative est loguée (« Adding product … to cart of user … ») |
+| Rate limiter | **order** : `GET /message` (`MessageController`) | `@RateLimiter(name = "rateLimiter")` : `limitForPeriod: 1`, `limitRefreshPeriod: 4s`, `timeoutDuration: 0s` | 1 appel autorisé toutes les 4 s, les suivants refusés immédiatement ; le fallback (typé `RequestNotPermitted`) répond **429** « Service indisponible : RateLimiter 'rateLimiter' does not permit further calls » |
+
+Points d'attention :
+- **Deux niveaux de rate limiting.** Celui de la gateway ne protège que `/products/**`. `/message` n'est pas routé par la gateway : il faut l'appeler directement sur order (`:8083/message`), et c'est le rate limiter d'order qui s'applique. Avec `limitForPeriod: 1`, une rafale JMeter de 10 requêtes donne **1 succès et 9 refus** (2 et 8 quand la valeur était 2).
+- **Périodes fixes côté Resilience4j.** Les périodes du rate limiter commencent à la création du limiteur : une rafale à cheval sur deux périodes peut obtenir le quota des deux. Côté gateway, `RedisRateLimiter` utilise un *token bucket*.
+- **Statut des refus.** Les deux rate limiters répondent **429** : JMeter compte les refus directement sur le code HTTP.
+- **Redis** : la gateway dépend de `spring-boot-starter-data-redis-reactive` et se connecte au Redis par défaut (`localhost:6379`, aucune propriété `spring.data.redis` dans `gateway.yml`). Redis n'est pas dans le `docker-compose.yaml`, il faut le lancer à part, par exemple `docker run -d -p 6379:6379 redis`. Si Redis est injoignable, `RedisRateLimiter` laisse passer les requêtes.
+- **Ordre retry / circuit breaker dans order.** Resilience4j enveloppe `Retry( CircuitBreaker( méthode ) )`. Le fallback doit être sur `@Retry` (l'extérieur) : posé sur `@CircuitBreaker`, il convertirait l'erreur réseau avant que le retry la voie, et il n'y aurait qu'une tentative. Les fallbacks sont **typés** (`ResourceAccessException`, `CallNotPermittedException`) : un fallback qui prend `Exception` transformerait aussi les erreurs métier en 503, et `retryExceptions` évite de réessayer une erreur métier qui ne changera pas.
+- **Tests** (`OrderIntegrationTest`) : 3 tentatives puis 503 quand user-service est injoignable, 503 sans appel quand le circuit est ouvert, 404 et un seul appel quand le produit n'existe pas (erreur non comptée par le circuit breaker), 429 au 3e appel à `/message` (le profil `test` fixe `limitForPeriod: 2` et une période d'1 h pour éviter un changement de période en cours de test).
+- **Pas de timeout** sur les clients HTTP d'order (`ProductClient`, `UserClient`). Le seul délai maximal est celui de la gateway (1 s, retries compris).
+- **Pas encore utilisés** : bulkhead, cache, traitement asynchrone, retry et rate limiting sur les autres routes de la gateway.
 
 ## Observabilité (`loki/`)
 
@@ -248,6 +325,7 @@ cd <module> && ./mvnw test                     # unitaires + intégration (Docke
 ```
 
 - Unitaires (Mockito), tranches web (`@WebMvcTest`), intégration/E2E (`@SpringBootTest` + Testcontainers PostgreSQL / MongoDB, profil `test`, sans config-server).
+- Dans `order`, chaque `@SpringBootTest` désactive le client de configuration (`spring.cloud.config.enabled=false`) : sinon un config-server lancé en local est importé et remplace la configuration de test.
 - Dans `order`, `ProductClient` et `UserClient` sont mockés : product-service et user-service n'ont pas besoin de tourner.
 - Couverture mesurée avec JaCoCo à **100 % des lignes et des branches** sur order, product et user (plugin non déclaré dans les POM) :
   ```bash
@@ -263,10 +341,12 @@ cd <module> && ./mvnw test                     # unitaires + intégration (Docke
 5. **Couverture de tests à 100 %** (lignes et branches) sur les trois services.
 6. **Observabilité** : Loki + Alloy (stockage passé de MinIO au filesystem), Prometheus + Grafana (datasources provisionnées, uid fixe), correction de la rotation des logs (`%i`).
 7. **Traces distribuées** avec Micrometer Tracing + Zipkin, endpoints actuator exclus du tracing.
-8. **API gateway** (Spring Cloud Gateway, en cours) et **nettoyage des traces** : gateway échantillonnée à 100 %, spans Spring Security orphelins et appels Eureka exclus.
+8. **API gateway** (Spring Cloud Gateway, en cours) et **nettoyage des traces** : gateway échantillonnée à 100 %, spans Spring Security orphelins et appels Eureka exclus ; `/error` en `permitAll` (les 500 n'étaient plus masqués en 403).
+9. **Circuit breaker** Resilience4j sur `addToCart` (un `HealthIndicator` compatible Boot 4 et un logger d'événements ont été essayés puis retirés).
+10. **Tolérance aux pannes** : retry dans order (erreurs réseau seulement) et dans la gateway, circuit breaker et fallback 503 dans la gateway, rate limiting (Resilience4j sur `/message`, Redis dans la gateway).
 
 ## À venir / points ouverts
 - API gateway : authentification JWT (`JwtAuthFilter` présent mais désactivé, validation du token à écrire).
 - Sécurité : les endpoints API et actuator (dont `shutdown`) sont en `permitAll`.
-- Résilience des appels inter-services (timeouts, retry, circuit breaker).
+- Résilience des appels inter-services : timeouts, `ignoreExceptions` pour que les erreurs métier (404, 400) ne comptent pas comme des échecs du circuit breaker, étendre le circuit breaker aux autres appels distants (lecture du panier, commande), un breaker par service distant.
 - Le contrôle de stock à l'ajout au panier ne tient pas compte de la quantité déjà dans le panier.

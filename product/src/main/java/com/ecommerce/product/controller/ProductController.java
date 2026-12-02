@@ -26,6 +26,7 @@ public class ProductController {
 
     private final ProductService productService;
     private final ProductResponseMapper productResponseMapper;
+    private int counter = 0;
 
     public ProductController(ProductService productService, ProductResponseMapper productResponseMapper) {
         this.productService = productService;
@@ -41,6 +42,15 @@ public class ProductController {
         return ResponseEntity.ok(productService.findAllProducts().stream()
                 .map(productResponseMapper::mapToProductResponse)
                 .toList());
+    }
+
+    @GetMapping("/simulate")
+    public ResponseEntity<String> simulateError(@RequestParam(defaultValue = "false") boolean simulate) {
+        if(simulate){
+            log.info("Simulating error for testing : "+counter++);
+            throw new RuntimeException("Simulating error");
+        }
+        return ResponseEntity.ok("Product service is ok");
     }
 
     @PostMapping

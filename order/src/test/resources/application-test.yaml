@@ -1,4 +1,5 @@
-# Test profile. Runs without the config-server, so it mirrors the schema settings of
+# Test profile. Runs without the config-server (spring.cloud.config.enabled=false on each @SpringBootTest:
+# set here, it would come too late for the optional:configserver import), so it mirrors the schema settings of
 # config-server/.../config/order-service.yml: Flyway creates the "order_service" schema and
 # applies the real migrations, then Hibernate validates the entities against them.
 # The datasource URL/credentials are injected by Testcontainers via @DynamicPropertySource.
@@ -17,3 +18,30 @@ spring:
     properties:
       hibernate:
         default_schema: order_service
+
+# Mirrors the resilience4j instances of order-service.yml, with test-friendly timings:
+# short retry wait, and a refresh period long enough that a test never straddles two rate-limit periods.
+resilience4j:
+  circuitbreaker:
+    instances:
+      productService:
+        # erreurs métier : pas des pannes du service distant, sinon quelques 404 ouvrent le circuit pour tout le monde
+        ignoreExceptions:
+          - com.ecommerce.order.exception.ProductNotFoundException
+          - com.ecommerce.order.exception.UserNotFoundException
+          - com.ecommerce.order.exception.OutOfStockException
+  retry:
+    instances:
+      retryBreaker:
+        maxAttempts: 3
+        waitDuration: 10ms
+        retryExceptions:
+          - org.springframework.web.client.ResourceAccessException
+  ratelimiter:
+    instances:
+      rateLimiter:
+        timeoutDuration: 0s
+        limitForPeriod: 2
+        limitRefreshPeriod: 1h
+
+message: Hello from test

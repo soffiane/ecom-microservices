@@ -270,4 +270,13 @@ class UserIntegrationTest {
                 .andExpect(jsonPath("$.info.title").value("User Service API"))
                 .andExpect(jsonPath("$.paths['/api/v1/users/{id}']").exists());
     }
+
+    @Test
+    void errorEndpoint_shouldBePublicSoThatServerErrorsAreNotTurnedInto403() throws Exception {
+        //given - an unhandled exception (e.g. remote service down) is forwarded by the container to /error
+
+        //when / then - the error controller answers (500), instead of Spring Security (403)
+        mockMvc.perform(get("/error"))
+                .andExpect(status().isInternalServerError());
+    }
 }

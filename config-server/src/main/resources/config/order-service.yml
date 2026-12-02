@@ -39,8 +39,13 @@ management:
     sampling:
       probability: 1.0
   endpoint:
+    health:
+      show-details: always
     shutdown:
       access: unrestricted
+  health:
+    circuitbreakers:
+      enabled: true
   endpoints:
     web:
       exposure:
@@ -59,3 +64,39 @@ logging:
       file-name-pattern: logs/order-service-%d{yyyy-MM-dd}.%i.log.gz
       max-file-size: 10MB
       max-history: 30
+
+#circuit-breaker
+resilience4j:
+  circuitbreaker:
+    instances:
+      productService:
+        registerHealthIndicator: true
+        slidingWindowSize: 10
+        minimumNumberOfCalls: 5
+        permittedNumberOfCallsInHalfOpenState: 3
+        waitDurationInOpenState: 10s
+        failureRateThreshold: 50
+        automaticTransitionFromOpenToHalfOpenEnabled: true
+        slidingWindowType: COUNT_BASED
+        # erreurs métier : pas des pannes du service distant, sinon quelques 404 ouvrent le circuit pour tout le monde
+        ignoreExceptions:
+          - com.ecommerce.order.exception.ProductNotFoundException
+          - com.ecommerce.order.exception.UserNotFoundException
+          - com.ecommerce.order.exception.OutOfStockException
+  retry:
+    instances:
+      retryBreaker:
+        maxAttempts: 3
+        waitDuration: 1s
+        # erreurs réseau seulement : une erreur métier (produit introuvable…) ne change pas en réessayant
+        retryExceptions:
+          - org.springframework.web.client.ResourceAccessException
+
+  rateLimiter:
+    instances:
+      rateLimiter:
+        timeoutDuration: 0s
+        limitForPeriod: 1
+        limitRefreshPeriod: 4s
+
+message: Hello from Order Service
