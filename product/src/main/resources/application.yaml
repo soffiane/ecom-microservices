@@ -26,3 +26,10 @@ spring:
   config:
     import: optional:configserver:http://localhost:8888
 
+---
+# secrets locaux (.env du module, gitignoré) ; jamais en profil test : les tests ne doivent pas toucher le cloud
+spring:
+  config:
+    activate:
+      on-profile: "!test"
+    import: optional:file:.env[.properties]

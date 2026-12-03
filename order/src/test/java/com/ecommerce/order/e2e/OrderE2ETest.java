@@ -12,6 +12,7 @@ import com.ecommerce.order.repository.OrderRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
@@ -67,6 +68,10 @@ class OrderE2ETest {
 
     @MockitoBean
     private UserClient userClient;
+
+    // pas de broker RabbitMQ pendant les tests : placeOrder publierait sur localhost:5672
+    @MockitoBean
+    private RabbitTemplate rabbitTemplate;
 
     @BeforeEach
     void setUp() {

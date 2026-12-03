@@ -29,6 +29,7 @@ Backend e-commerce découpé en microservices Spring Boot : catalogue produits, 
 | `product/` | `product-service` | 8081 | PostgreSQL (JPA) | `/api/v1/products` |
 | `user/` | `user-service` | 8082 | MongoDB | `/api/v1/users` |
 | `order/` | `order-service` | 8083 | PostgreSQL (JPA + Flyway, schéma `order_service`) | `/api/v1/cart`, `/api/v1/orders` |
+| `notification/` | `notification` | 8086 | — (consomme `order.queue` sur RabbitMQ) | — |
 
 Chaque module est un **projet Maven indépendant** avec son propre `mvnw` (pas de POM parent).
 
@@ -44,14 +45,19 @@ Chaque module est un **projet Maven indépendant** avec son propre `mvnw` (pas d
 
 | Service | Variables |
 |---|---|
-| order | `DB_USERNAME`, `DB_PASSWORD` |
-| product | `POSTGRES_URL`, `POSTGRES_USERNAME`, `POSTGRES_PASSWORD` |
-| user | `MONGODB_URI` (défaut : `mongodb://localhost:27017/user`) |
+| order | `DB_URL` (défaut : PostgreSQL local, schéma `order_service`), `DB_USERNAME`, `DB_PASSWORD`, RabbitMQ |
+| product | `POSTGRES_URL`, `POSTGRES_USERNAME`, `POSTGRES_PASSWORD`, RabbitMQ |
+| user | `MONGODB_URI` (défaut : `mongodb://localhost:27017/user`), RabbitMQ |
+| config-server, notification | RabbitMQ |
+
+RabbitMQ = `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USERNAME`, `RABBITMQ_PASSWORD`, `RABBITMQ_VIRTUAL_HOST` (défauts : broker local, `guest`).
+
+Chaque module a un fichier **`.env`** (gitignoré, jamais commité) avec ses valeurs, par exemple les services cloud (PostgreSQL, MongoDB Atlas, CloudAMQP) pour se passer des conteneurs locaux. Il est chargé par Spring (`spring.config.import: optional:file:.env[.properties]` dans `application.yaml`), donc le service doit être lancé **depuis son dossier** (`./mvnw spring-boot:run`, ou répertoire de travail = module dans IntelliJ). Il n'est pas chargé en profil `test` : les tests restent sur Testcontainers et ne touchent jamais le cloud. Une variable d'environnement du système ou de la configuration de lancement IntelliJ est prioritaire sur le `.env`. Sur CloudAMQP, le vhost est égal au nom d'utilisateur (pas au nom du serveur).
 
 ### Ordre de lancement
 
 ```bash
-docker compose up -d                 # racine : PostgreSQL 16, pgAdmin, RabbitMQ
+docker compose up -d                 # racine : PostgreSQL 16, pgAdmin, RabbitMQ, Redis
 (cd loki && docker compose up -d)    # observabilité : Loki, Alloy, Prometheus, Grafana, Zipkin
 
 cd config-server && ./mvnw spring-boot:run   # 1. configuration
@@ -59,6 +65,7 @@ cd eureka        && ./mvnw spring-boot:run   # 2. registre de services
 cd product       && ./mvnw spring-boot:run   # 3. puis les services, dans n'importe quel ordre
 cd user          && ./mvnw spring-boot:run
 cd order         && ./mvnw spring-boot:run
+cd notification  && ./mvnw spring-boot:run   # consommateur des événements de commande
 cd gateway       && ./mvnw spring-boot:run   # 4. facultatif : point d'entrée sur :8080
 ```
 
@@ -102,6 +109,8 @@ L'utilisateur est identifié par l'en-tête **`X-User-ID`** (id MongoDB de user-
 | POST | `/api/v1/orders` | Passer commande à partir du panier, puis le vider |
 
 Les prix stockés sont **unitaires** ; les totaux sont calculés `prix × quantité`. Produit ou utilisateur introuvable → 404.
+
+**Événement de commande** : après l'enregistrement, `placeOrder` publie un `OrderCreatedEvent` sur RabbitMQ, consommé par le service notification (voir [Communication asynchrone](#communication-asynchrone-rabbitmq)).
 
 ## Communication entre services avant Eureka
 ![img_1.png](img_1.png)
@@ -289,11 +298,92 @@ Points d'attention :
 - **Deux niveaux de rate limiting.** Celui de la gateway ne protège que `/products/**`. `/message` n'est pas routé par la gateway : il faut l'appeler directement sur order (`:8083/message`), et c'est le rate limiter d'order qui s'applique. Avec `limitForPeriod: 1`, une rafale JMeter de 10 requêtes donne **1 succès et 9 refus** (2 et 8 quand la valeur était 2).
 - **Périodes fixes côté Resilience4j.** Les périodes du rate limiter commencent à la création du limiteur : une rafale à cheval sur deux périodes peut obtenir le quota des deux. Côté gateway, `RedisRateLimiter` utilise un *token bucket*.
 - **Statut des refus.** Les deux rate limiters répondent **429** : JMeter compte les refus directement sur le code HTTP.
-- **Redis** : la gateway dépend de `spring-boot-starter-data-redis-reactive` et se connecte au Redis par défaut (`localhost:6379`, aucune propriété `spring.data.redis` dans `gateway.yml`). Redis n'est pas dans le `docker-compose.yaml`, il faut le lancer à part, par exemple `docker run -d -p 6379:6379 redis`. Si Redis est injoignable, `RedisRateLimiter` laisse passer les requêtes.
+- **Redis** : la gateway dépend de `spring-boot-starter-data-redis-reactive` et se connecte au Redis par défaut (`localhost:6379`, aucune propriété `spring.data.redis` dans `gateway.yml`). Redis est lancé par le `docker-compose.yaml` racine (service `redis`, conteneur `shop-redis`). Si Redis est injoignable, `RedisRateLimiter` laisse passer les requêtes.
 - **Ordre retry / circuit breaker dans order.** Resilience4j enveloppe `Retry( CircuitBreaker( méthode ) )`. Le fallback doit être sur `@Retry` (l'extérieur) : posé sur `@CircuitBreaker`, il convertirait l'erreur réseau avant que le retry la voie, et il n'y aurait qu'une tentative. Les fallbacks sont **typés** (`ResourceAccessException`, `CallNotPermittedException`) : un fallback qui prend `Exception` transformerait aussi les erreurs métier en 503, et `retryExceptions` évite de réessayer une erreur métier qui ne changera pas.
 - **Tests** (`OrderIntegrationTest`) : 3 tentatives puis 503 quand user-service est injoignable, 503 sans appel quand le circuit est ouvert, 404 et un seul appel quand le produit n'existe pas (erreur non comptée par le circuit breaker), 429 au 3e appel à `/message` (le profil `test` fixe `limitForPeriod: 2` et une période d'1 h pour éviter un changement de période en cours de test).
 - **Pas de timeout** sur les clients HTTP d'order (`ProductClient`, `UserClient`). Le seul délai maximal est celui de la gateway (1 s, retries compris).
 - **Pas encore utilisés** : bulkhead, cache, traitement asynchrone, retry et rate limiting sur les autres routes de la gateway.
+
+## Communication asynchrone (RabbitMQ)
+
+### Pourquoi ?
+Au lieu que les services s'appellent directement (HTTP synchrone : l'appelant attend la réponse et échoue si la cible est en panne), ils passent par une **file de messages** gérée par un *broker*. Le producteur dépose le message et continue son travail ; le consommateur le traite quand il est disponible. Si le service cible est en panne, le message **reste dans la file** le temps qu'il revienne, puis il est traité.
+
+- **Découplage** : le producteur ne connaît pas les consommateurs (ni leur adresse, ni leur nombre) ; on peut en ajouter sans le modifier.
+- **Non bloquant** : la requête de l'utilisateur ne dépend plus du temps de traitement ni de la disponibilité des services en aval.
+- **Scalabilité** : plusieurs instances d'un consommateur se partagent la même file (*competing consumers*) ; la file absorbe les pics de charge.
+- **Tolérance aux pannes** : le message survit à l'arrêt du consommateur, à condition que la file soit *durable* et le message *persistant* (c'est le cas ici : files déclarées `durable`, messages persistants par défaut avec `RabbitTemplate`).
+- Modèle naturel des architectures **serverless** et orientées événements (une fonction déclenchée par l'arrivée d'un message).
+- **Contreparties** : cohérence à terme (le consommateur traite *plus tard*), livraison « au moins une fois » (un message peut être reçu deux fois : le traitement doit être idempotent), et un composant de plus à exploiter (le broker).
+
+Autres solutions : **Amazon SQS** (Simple Queue Service, file managée d'AWS, souvent couplée à SNS pour le *fan-out*), Apache **Kafka** (journal d'événements distribué, rejouable), Azure Service Bus, Google Pub/Sub.
+
+### Exchange, bindings, queue
+```text
+ producteur ──message + clé de routage──► EXCHANGE ──binding (clé / motif)──► QUEUE ──► consommateur
+                                       (bureau de poste)                     (boîte aux lettres)
+```
+- L'**exchange** est le bureau de poste : il reçoit chaque message et applique une logique de routage. Un producteur publie toujours sur un exchange, jamais directement dans une file.
+- Les **bindings** relient l'exchange aux files : ce sont les règles (clé ou motif de routage) qui envoient chaque message dans la ou les bonnes files.
+- La **queue** stocke les messages jusqu'à leur consommation. Le **consumer** s'abonne (*subscribe*) à la file pour récupérer les messages ; il les acquitte (*ack*) une fois traités, sinon ils sont redistribués.
+- Un message qu'aucun binding ne fait correspondre est **jeté sans erreur** (sauf option `mandatory` ou *alternate exchange*).
+
+### Types d'exchange
+
+| Type | Routage | Exemple |
+|---|---|---|
+| **direct** | vers la file dont la clé de binding est **égale** à la clé de routage | clé `order.created` → file liée avec `order.created` |
+| **fanout** | **diffusion** à toutes les files liées, la clé est ignorée | un événement envoyé à la fois aux notifications, à l'analytique, à l'audit |
+| **topic** | **motifs** sur une clé découpée par des points : `*` = exactement un mot, `#` = zéro ou plusieurs mots | `order.*` reçoit `order.created` et `order.cancelled` ; `order.#` reçoit aussi `order.payment.failed` |
+| **headers** | sur des couples **clé-valeur des en-têtes** du message (`x-match: all` ou `any`), la clé de routage est ignorée | `type=order`, `region=eu` |
+
+RabbitMQ fournit aussi un *default exchange* (direct, sans nom) où chaque file est liée avec son propre nom : publier avec la clé `order.queue` dépose directement dans cette file.
+
+### Mise en place dans ce projet
+Ajout d'un **service de notification** qui consomme les événements de commande publiés par order.
+
+```text
+ order-service :8083                                                         notification :8086
+ placeOrder() ──OrderCreatedEvent (JSON)──► order.exchange ──order.key──► order.queue ──► OrderEventConsumer
+             RabbitTemplate.convertAndSend   (topic, durable)  (binding)     (durable)     @RabbitListener
+```
+
+| Élément | Où | Détail |
+|---|---|---|
+| Producteur | `order` : `OrderServiceImpl.placeOrder` | après l'enregistrement de la commande et le vidage du panier, `rabbitTemplate.convertAndSend(exchangeName, orderKey, event)` ; exchange et clé injectés par `@Value` depuis `rabbitmq.exchange.name` / `rabbitmq.routing.key` |
+| Topologie | `RabbitMQConfiguration` dans **order et notification** | exchange topic durable `order.exchange`, file durable `order.queue`, binding `order.key`. Les deux services la déclarent : la déclaration est idempotente, le premier démarré la crée (si les paramètres diffèrent, RabbitMQ refuse la seconde). Dans order, un `RabbitAdmin` la déclare à la première connexion |
+| Consommateur | `notification` : `consumer/OrderEventConsumer` | `@RabbitListener(queues = "${rabbitmq.queue.name}")`, logue l'événement reçu (`Order event consumed …`) ; l'envoi réel d'une notification (mail, SMS) reste à écrire |
+| Sérialisation | `JacksonJsonMessageConverter` des deux côtés | message en JSON. Côté consommateur, le type est déduit du paramètre de la méthode `@RabbitListener` (l'en-tête `__TypeId__` porte la classe d'order, absente de notification) |
+| Noms | `rabbitmq.*` | dans `config-server/.../config/order-service.yml` pour order, dans `notification/src/main/resources/application.yaml` pour notification : **à garder identiques** |
+
+**DTO de communication** : les services échangent des DTO, jamais leurs entités JPA. `OrderCreatedEvent` (`orderId`, `userId`, `status`, `items`, `totalAmount`, `createdAt`) et `OrderItemDTO` (`id`, `productId`, `quantity`, `price` unitaire, `subTotal`) sont **dupliqués** dans `order/dto` et `notification/dto` (pas de bibliothèque partagée) : chaque service reste indépendant, mais un champ renommé d'un côté arrive vide de l'autre. Les faire évoluer ensemble, en ajoutant des champs plutôt qu'en les renommant.
+
+Le service **notification** (`notification/`, port **8086**, Spring Boot 4.2.0, `spring-boot-starter-rabbitmq`) est autonome : sa configuration est dans son propre `application.yaml` (pas de config-server, pas d'Eureka, pas d'API HTTP). Lancement : `cd notification && ./mvnw spring-boot:run`.
+
+**Points d'attention**
+- **Clé de routage exacte** : un message dont la clé ne correspond à aucun binding est jeté sans erreur (une clé `.order.key` faisait disparaître tous les événements). Pas de `mandatory` ni de *publisher confirms* : order ne sait pas si le message a été routé.
+- **Envoi avant le commit** : l'événement est publié dans la transaction de `placeOrder`. Si le commit échoue, il est quand même parti ; si RabbitMQ est injoignable, la commande échoue (500). Le pattern *transactional outbox* règle ces deux cas.
+- **Pas de file d'erreurs (DLQ)** : si le consommateur lève une exception, le message est remis dans la file et redistribué en boucle (un message JSON illisible est, lui, rejeté et perdu).
+- **Tests** : dans order, `RabbitTemplate` est mocké dans les tests Spring (pas de broker) et `OrderServiceTest` vérifie l'exchange, la clé et le contenu de l'`OrderCreatedEvent`. Aucun test ne passe par un vrai broker ; notification n'a qu'un test de chargement du contexte.
+
+### Connexion au RabbitMQ cloud (CloudAMQP)
+Le broker utilisé est une instance **CloudAMQP** (RabbitMQ managé) : plus besoin du conteneur `rabbitmq` local. La connexion passe par les variables d'environnement lues dans `spring.rabbitmq` :
+
+```properties
+# .env du module (gitignoré) : order, product, user, config-server, notification
+RABBITMQ_HOST=<serveur>.rmq.cloudamqp.com
+RABBITMQ_PORT=5672
+RABBITMQ_USERNAME=<utilisateur>
+RABBITMQ_PASSWORD=<mot de passe>
+RABBITMQ_VIRTUAL_HOST=<utilisateur>
+```
+
+- Valeurs dans la page *Details* de l'instance CloudAMQP (ou dans son URL `amqp://utilisateur:motdepasse@serveur/vhost`).
+- **Sur CloudAMQP, le vhost est égal au nom d'utilisateur**, pas au nom du serveur. Avec un mauvais vhost, la connexion est refusée : `NOT_ALLOWED - vhost … not found` (reply-code 530).
+- Port **5672** = AMQP sans TLS. Pour TLS (5671), il faudrait en plus `spring.rabbitmq.ssl.enabled: true` (non configuré).
+- L'interface d'administration (files, messages en attente, débit) est accessible depuis la console CloudAMQP (*RabbitMQ Manager*) ; en local, http://localhost:15672.
+- Tous les services qui dépendent d'AMQP (Spring Cloud Bus compris) doivent pointer vers le **même** broker et le même vhost.
+- Chargement du `.env` : voir [Variables d'environnement](#variables-denvironnement) (notification et order le reçoivent aussi via les configurations de lancement IntelliJ).
 
 ## Observabilité (`loki/`)
 
@@ -326,7 +416,7 @@ cd <module> && ./mvnw test                     # unitaires + intégration (Docke
 
 - Unitaires (Mockito), tranches web (`@WebMvcTest`), intégration/E2E (`@SpringBootTest` + Testcontainers PostgreSQL / MongoDB, profil `test`, sans config-server).
 - Dans `order`, chaque `@SpringBootTest` désactive le client de configuration (`spring.cloud.config.enabled=false`) : sinon un config-server lancé en local est importé et remplace la configuration de test.
-- Dans `order`, `ProductClient` et `UserClient` sont mockés : product-service et user-service n'ont pas besoin de tourner.
+- Dans `order`, `ProductClient` et `UserClient` sont mockés : product-service et user-service n'ont pas besoin de tourner. `RabbitTemplate` est aussi mocké : pas besoin de RabbitMQ (l'envoi de l'événement est vérifié dans `OrderServiceTest`).
 - Couverture mesurée avec JaCoCo à **100 % des lignes et des branches** sur order, product et user (plugin non déclaré dans les POM) :
   ```bash
   ./mvnw clean org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.12:report
@@ -344,6 +434,7 @@ cd <module> && ./mvnw test                     # unitaires + intégration (Docke
 8. **API gateway** (Spring Cloud Gateway, en cours) et **nettoyage des traces** : gateway échantillonnée à 100 %, spans Spring Security orphelins et appels Eureka exclus ; `/error` en `permitAll` (les 500 n'étaient plus masqués en 403).
 9. **Circuit breaker** Resilience4j sur `addToCart` (un `HealthIndicator` compatible Boot 4 et un logger d'événements ont été essayés puis retirés).
 10. **Tolérance aux pannes** : retry dans order (erreurs réseau seulement) et dans la gateway, circuit breaker et fallback 503 dans la gateway, rate limiting (Resilience4j sur `/message`, Redis dans la gateway).
+11. **Communication asynchrone** : order publie un `OrderCreatedEvent` sur RabbitMQ à chaque commande (`order.exchange` → `order.queue`), consommé par le nouveau service notification ; broker CloudAMQP et bases cloud configurés par des fichiers `.env`.
 
 ## À venir / points ouverts
 - API gateway : authentification JWT (`JwtAuthFilter` présent mais désactivé, validation du token à écrire).

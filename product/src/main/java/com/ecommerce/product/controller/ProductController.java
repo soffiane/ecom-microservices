@@ -47,7 +47,7 @@ public class ProductController {
     @GetMapping("/simulate")
     public ResponseEntity<String> simulateError(@RequestParam(defaultValue = "false") boolean simulate) {
         if(simulate){
-            log.info("Simulating error for testing : "+counter++);
+            log.info("Simulating error for testing : {}", counter++);
             throw new RuntimeException("Simulating error");
         }
         return ResponseEntity.ok("Product service is ok");

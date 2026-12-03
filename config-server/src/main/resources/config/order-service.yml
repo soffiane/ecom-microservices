@@ -1,12 +1,15 @@
 spring:
   rabbitmq:
-    host: localhost
-    port: 5672
-    username: guest
-    password: guest
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USERNAME:guest}
+    password: ${RABBITMQ_PASSWORD:guest}
+    connection-timeout: 30000
+    virtual-host: ${RABBITMQ_VIRTUAL_HOST:guest}
   datasource:
     # Default "postgres" database (always present); order-service owns the "order_service" schema.
-    url: jdbc:postgresql://localhost:5432/postgres?currentSchema=order_service
+    # DB_URL : base cloud ; sans elle, PostgreSQL local du docker-compose
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/postgres?currentSchema=order_service}
     driverClassName: org.postgresql.Driver
     username: ${DB_USERNAME}
     password: ${DB_PASSWORD}
@@ -26,6 +29,14 @@ spring:
         default_schema: order_service
 server:
   port: 8083
+
+rabbitmq:
+  exchange:
+    name: order.exchange
+  queue:
+    name: order.queue
+  routing:
+    key: order.key
 
 eureka:
   client:

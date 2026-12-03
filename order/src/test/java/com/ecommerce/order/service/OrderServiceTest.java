@@ -3,6 +3,8 @@ package com.ecommerce.order.service;
 import com.ecommerce.order.domain.CartItem;
 import com.ecommerce.order.domain.Order;
 import com.ecommerce.order.domain.OrderStatus;
+import com.ecommerce.order.dto.OrderCreatedEvent;
+import com.ecommerce.order.dto.OrderItemDTO;
 import com.ecommerce.order.dto.OrderResponse;
 import com.ecommerce.order.exception.EmptyCartException;
 import com.ecommerce.order.mapper.OrderResponseMapper;
@@ -10,9 +12,12 @@ import com.ecommerce.order.repository.OrderRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -20,6 +25,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension.class)
@@ -34,6 +40,9 @@ class OrderServiceTest {
     @Mock
     private OrderResponseMapper orderResponseMapper;
 
+    @Mock
+    private RabbitTemplate rabbitTemplate;
+
     @InjectMocks
     private OrderServiceImpl orderService;
 
@@ -43,6 +52,10 @@ class OrderServiceTest {
 
     @BeforeEach
     void setUp() {
+        // champs @Value : non remplis par @InjectMocks (valeurs de rabbitmq.* dans order-service.yml)
+        ReflectionTestUtils.setField(orderService, "exchangeName", "order.exchange");
+        ReflectionTestUtils.setField(orderService, "orderKey", "order.key");
+
         cartItem = CartItem.builder()
                 .id(1L)
                 .userId("10")
@@ -87,6 +100,37 @@ class OrderServiceTest {
     }
 
     @Test
+    void placeOrder_shouldPublishOrderEventWithBoundRoutingKey() {
+        //given
+        String userId = "10";
+        when(cartService.getUserCartItems(userId)).thenReturn(Optional.of(List.of(cartItem)));
+        // comme JPA : save attribue l'id à l'instance passée et la renvoie
+        when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> {
+            Order saved = invocation.getArgument(0);
+            saved.setId(1L);
+            return saved;
+        });
+
+        //when
+        orderService.placeOrder(userId);
+
+        //then - routing key must match the queue binding (rabbitmq.routing.key: order.key)
+        ArgumentCaptor<OrderCreatedEvent> captor = ArgumentCaptor.forClass(OrderCreatedEvent.class);
+        verify(rabbitTemplate).convertAndSend(eq("order.exchange"), eq("order.key"), captor.capture());
+        OrderCreatedEvent event = captor.getValue();
+        assertEquals(1L, event.getOrderId());
+        assertEquals(userId, event.getUserId());
+        assertEquals(OrderStatus.CONFIRMED, event.getStatus());
+        assertEquals(new BigDecimal("2000.00"), event.getTotalAmount());
+        assertEquals(1, event.getItems().size());
+        OrderItemDTO item = event.getItems().get(0);
+        assertEquals(100L, item.getProductId());
+        assertEquals(2, item.getQuantity());
+        assertEquals(new BigDecimal("1000.00"), item.getPrice());
+        assertEquals(new BigDecimal("2000.00"), item.getSubTotal());
+    }
+
+    @Test
     void placeOrder_shouldThrowEmptyCartExceptionWhenCartIsEmpty() {
         //given
         String userId = "10";
@@ -97,6 +141,7 @@ class OrderServiceTest {
         verify(cartService).getUserCartItems(userId);
         verify(orderRepository, never()).save(any(Order.class));
         verify(cartService, never()).clearCart(userId);
+        verifyNoInteractions(rabbitTemplate);
     }
 
     @Test
@@ -119,7 +164,11 @@ class OrderServiceTest {
                 .build();
 
         when(cartService.getUserCartItems(userId)).thenReturn(Optional.of(List.of(item1, item2)));
-        when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> {
+            Order saved = invocation.getArgument(0);
+            saved.setId(1L);
+            return saved;
+        });
         when(orderResponseMapper.mapToOrderResponse(any(Order.class))).thenAnswer(invocation -> {
             Order savedOrder = invocation.getArgument(0);
             return OrderResponse.builder()
@@ -144,7 +193,11 @@ class OrderServiceTest {
         //given
         String userId = "10";
         when(cartService.getUserCartItems(userId)).thenReturn(Optional.of(List.of(cartItem)));
-        when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> {
+            Order saved = invocation.getArgument(0);
+            saved.setId(1L);
+            return saved;
+        });
         when(orderResponseMapper.mapToOrderResponse(any(Order.class))).thenAnswer(invocation -> {
             Order savedOrder = invocation.getArgument(0);
             return OrderResponse.builder()

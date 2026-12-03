@@ -45,3 +45,12 @@ resilience4j:
         limitRefreshPeriod: 1h
 
 message: Hello from test
+
+# Mirrors order-service.yml (read by RabbitMQConfiguration); RabbitTemplate is mocked in the tests
+rabbitmq:
+  exchange:
+    name: order.exchange
+  queue:
+    name: order.queue
+  routing:
+    key: order.key

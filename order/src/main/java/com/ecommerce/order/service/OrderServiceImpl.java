@@ -4,10 +4,14 @@ import com.ecommerce.order.domain.CartItem;
 import com.ecommerce.order.domain.Order;
 import com.ecommerce.order.domain.OrderItem;
 import com.ecommerce.order.domain.OrderStatus;
+import com.ecommerce.order.dto.OrderCreatedEvent;
+import com.ecommerce.order.dto.OrderItemDTO;
 import com.ecommerce.order.dto.OrderResponse;
 import com.ecommerce.order.exception.EmptyCartException;
 import com.ecommerce.order.mapper.OrderResponseMapper;
 import com.ecommerce.order.repository.OrderRepository;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -15,16 +19,24 @@ import java.math.BigDecimal;
 import java.util.List;
 
 @Service
-public class OrderServiceImpl implements OrderService{
+public class OrderServiceImpl implements OrderService {
 
     private final OrderRepository orderRepository;
     private final CartService cartService;
     private final OrderResponseMapper orderResponseMapper;
+    private final RabbitTemplate rabbitTemplate;
 
-    public OrderServiceImpl(OrderRepository orderRepository, CartService cartService, OrderResponseMapper orderResponseMapper) {
+    @Value("${rabbitmq.exchange.name}")
+    private String exchangeName;
+
+    @Value("${rabbitmq.routing.key}")
+    private String orderKey;
+
+    public OrderServiceImpl(OrderRepository orderRepository, CartService cartService, OrderResponseMapper orderResponseMapper, RabbitTemplate rabbitTemplate) {
         this.orderRepository = orderRepository;
         this.cartService = cartService;
         this.orderResponseMapper = orderResponseMapper;
+        this.rabbitTemplate = rabbitTemplate;
     }
 
     @Override
@@ -51,6 +63,27 @@ public class OrderServiceImpl implements OrderService{
         Order saved = orderRepository.save(order);
         //clear cart
         cartService.clearCart(userId);
+        //send event to rabbitMQ
+        // la clé doit correspondre au binding (rabbitmq.routing.key) : sinon RabbitMQ jette le message sans erreur
+        OrderCreatedEvent event = new OrderCreatedEvent(order.getId(),
+                order.getUserId(),
+                order.getStatus(),
+                mapToOrderItemDTOs(order.getItems()),
+                order.getTotalAmount(),
+                order.getCreatedAt()
+        );
+        //rabbitTemplate.convertAndSend(exchangeName, orderKey ,Map.of("orderId", saved.getId(), "status", "CREATED"));
+        rabbitTemplate.convertAndSend(exchangeName, orderKey, event);
         return orderResponseMapper.mapToOrderResponse(saved);
+    }
+
+    private List<OrderItemDTO> mapToOrderItemDTOs(List<OrderItem> items) {
+        return items.stream().map(item -> new OrderItemDTO(
+                item.getId(),
+                item.getProductId(),
+                item.getQuantity(),
+                item.getPrice(),
+                item.getPrice().multiply(BigDecimal.valueOf(item.getQuantity())))
+        ).toList();
     }
 }

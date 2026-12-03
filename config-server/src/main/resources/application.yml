@@ -11,6 +11,16 @@ spring:
           #search-locations: classpath:/config
           search-locations: file:///C:/Users/Forza%20PC/Desktop/Workspaces/ecom-microservices/config-server/src/main/resources/config
 
+  # Spring Cloud Bus : même broker que les services
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USERNAME:guest}
+    password: ${RABBITMQ_PASSWORD:guest}
+    virtual-host: ${RABBITMQ_VIRTUAL_HOST:/}
+  config:
+    import: optional:file:.env[.properties]
+
 server:
   port: 8888
 
