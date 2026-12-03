@@ -52,7 +52,7 @@ Chaque module est un **projet Maven indépendant** avec son propre `mvnw` (pas d
 
 RabbitMQ = `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USERNAME`, `RABBITMQ_PASSWORD`, `RABBITMQ_VIRTUAL_HOST` (défauts : broker local, `guest`).
 
-Chaque module a un fichier **`.env`** (gitignoré, jamais commité) avec ses valeurs, par exemple les services cloud (PostgreSQL, MongoDB Atlas, CloudAMQP) pour se passer des conteneurs locaux. Il est chargé par Spring (`spring.config.import: optional:file:.env[.properties]` dans `application.yaml`), donc le service doit être lancé **depuis son dossier** (`./mvnw spring-boot:run`, ou répertoire de travail = module dans IntelliJ). Il n'est pas chargé en profil `test` : les tests restent sur Testcontainers et ne touchent jamais le cloud. Une variable d'environnement du système ou de la configuration de lancement IntelliJ est prioritaire sur le `.env`. Sur CloudAMQP, le vhost est égal au nom d'utilisateur (pas au nom du serveur).
+Chaque module a un fichier **`.env`** (gitignoré, jamais commité) avec ses valeurs, par exemple les services cloud (PostgreSQL, MongoDB Atlas, CloudAMQP) pour se passer des conteneurs locaux. Il est chargé par Spring (`spring.config.import: optional:file:.env[.properties],optional:file:<module>/.env[.properties]` dans `application.yaml`) : le service peut être lancé depuis son dossier (`./mvnw spring-boot:run`) **ou depuis la racine du dépôt** (répertoire de travail par défaut dans IntelliJ, logs dans `logs/` lus par Alloy). Il n'est pas chargé en profil `test` : les tests restent sur Testcontainers et ne touchent jamais le cloud. Une variable d'environnement du système ou de la configuration de lancement IntelliJ est prioritaire sur le `.env`. Sur CloudAMQP, le vhost est égal au nom d'utilisateur (pas au nom du serveur).
 
 ### Ordre de lancement
 
@@ -168,7 +168,7 @@ Les **filtres** interceptent les requêtes entrantes et les réponses :
 `LoggingFilter` et `JwtAuthFilter` sont dans `gateway/filter/`, désactivés (`@Component` commenté).
 
 ## Comparaison entre configuration yml et code java
-![routes yml vs java code.png](../../routes%20yml%20vs%20java%20code.png)
+![api gateway routes yaml vs java code config.png](../../api%20gateway%20routes%20yaml%20vs%20java%20code%20config.png)
 ### Mise en place dans ce projet
 - Module `gateway/` : Spring Cloud Gateway **server WebFlux** (réactif, Netty) sur le port **8080**. Spring Boot 4.2.0, contre 4.1.2 pour les autres modules.
 - **Configuration dans le config-server** (`config-server/src/main/resources/config/gateway.yml`), plus pratique : le `application.yaml` local ne contient que le nom et `spring.config.import`. Pour voir la configuration servie : http://localhost:8888/gateway/default.
@@ -319,6 +319,7 @@ Au lieu que les services s'appellent directement (HTTP synchrone : l'appelant at
 Autres solutions : **Amazon SQS** (Simple Queue Service, file managée d'AWS, souvent couplée à SNS pour le *fan-out*), Apache **Kafka** (journal d'événements distribué, rejouable), Azure Service Bus, Google Pub/Sub.
 
 ### Exchange, bindings, queue
+![RabbitMQ exchange types.png](../../RabbitMQ%20exchange%20types.png)
 ```text
  producteur ──message + clé de routage──► EXCHANGE ──binding (clé / motif)──► QUEUE ──► consommateur
                                        (bureau de poste)                     (boîte aux lettres)

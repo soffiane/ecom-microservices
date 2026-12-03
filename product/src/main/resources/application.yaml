@@ -32,4 +32,5 @@ spring:
   config:
     activate:
       on-profile: "!test"
-    import: optional:file:.env[.properties]
+    # .env si lancé depuis le module, product/.env si lancé depuis la racine (logs dans logs/, lu par Alloy)
+    import: optional:file:.env[.properties],optional:file:product/.env[.properties]

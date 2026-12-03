@@ -29,7 +29,7 @@ Stack: Java 21, Spring Boot 4.1.2, Spring Cloud 2025.1.4 (Config, Bus, Netflix E
   - product: `POSTGRES_URL`, `POSTGRES_USERNAME`, `POSTGRES_PASSWORD`
   - user: `MONGODB_URI` (defaults to `mongodb://localhost:27017/user`)
   - order, product, user, config-server (Bus), notification: `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USERNAME`, `RABBITMQ_PASSWORD`, `RABBITMQ_VIRTUAL_HOST` (defaults: local broker, `guest`; on CloudAMQP the vhost equals the username)
-  - Values live in a gitignored **`.env` per module** (cloud PostgreSQL / MongoDB Atlas / CloudAMQP, so no local containers are needed). order/product/user load it with a `---` document `spring.config.activate.on-profile: "!test"` + `spring.config.import: optional:file:.env[.properties]` (relative to the **working directory = module dir**); config-server loads it unconditionally; notification and order are also wired through IntelliJ `envFilePaths`. Never load it in the `test` profile (tests would reach the cloud). Never print or commit `.env` values; OS / run-config env vars take precedence over it.
+  - Values live in a gitignored **`.env` per module** (cloud PostgreSQL / MongoDB Atlas / CloudAMQP, so no local containers are needed). order/product/user load it with a `---` document `spring.config.activate.on-profile: "!test"` + `spring.config.import: optional:file:.env[.properties],optional:file:<module>/.env[.properties]` (relative to the working directory: the first path when started from the module dir, the second from the repo root — keep both); config-server loads it unconditionally (same two paths, checked from the repo root via `/actuator/env`); notification and order are also wired through IntelliJ `envFilePaths`. Never load it in the `test` profile (tests would reach the cloud). Never print or commit `.env` values; OS / run-config env vars take precedence over it.
 - `sql/properties.sql` + root `Dockerfile` are for the (inactive) JDBC config backend.
 
 ### Local infrastructure (root `docker-compose.yaml`)
@@ -75,7 +75,7 @@ Loki in simple-scalable mode (`read`/`write`/`backend` behind the nginx `gateway
 - With a faulty rewrite, the service receives an unmapped path and answers 404 (403 before `/error` was made public, see Security below).
 
 ### Logging (config-server files)
-Each service writes `logs/<application-name>.log`, relative to the working directory it was started from (repo root → `logs/`, the path Alloy reads). **Conflict**: the `.env` import is relative to the working directory too and needs the module dir, so a service started from its module writes to `<module>/logs/` (not read by Alloy) — README still advises starting from the repo root for the logs. `logging.logback.rollingpolicy.file-name-pattern` **must contain `%i`** (size + date rotation); without it Logback fails and the service writes no log file.
+Each service writes `logs/<application-name>.log`, relative to the working directory it was started from (repo root → `logs/`, the path Alloy reads). Start services from the repo root to get logs in `logs/`; the `.env` import also works from there (`<module>/.env` path). Started from its module dir, a service still finds its `.env` but writes to `<module>/logs/` (not read by Alloy). `logging.logback.rollingpolicy.file-name-pattern` **must contain `%i`** (size + date rotation); without it Logback fails and the service writes no log file.
 
 ### Commands
 Run from inside a module directory (`cd order`, etc.):

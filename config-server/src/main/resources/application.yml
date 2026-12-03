@@ -19,7 +19,8 @@ spring:
     password: ${RABBITMQ_PASSWORD:guest}
     virtual-host: ${RABBITMQ_VIRTUAL_HOST:/}
   config:
-    import: optional:file:.env[.properties]
+    # .env si lancé depuis le module, config-server/.env si lancé depuis la racine (logs dans logs/, lu par Alloy)
+    import: optional:file:.env[.properties],optional:file:config-server/.env[.properties]
 
 server:
   port: 8888

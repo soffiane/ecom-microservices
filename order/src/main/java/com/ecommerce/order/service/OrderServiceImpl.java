@@ -72,7 +72,6 @@ public class OrderServiceImpl implements OrderService {
                 order.getTotalAmount(),
                 order.getCreatedAt()
         );
-        //rabbitTemplate.convertAndSend(exchangeName, orderKey ,Map.of("orderId", saved.getId(), "status", "CREATED"));
         rabbitTemplate.convertAndSend(exchangeName, orderKey, event);
         return orderResponseMapper.mapToOrderResponse(saved);
     }
