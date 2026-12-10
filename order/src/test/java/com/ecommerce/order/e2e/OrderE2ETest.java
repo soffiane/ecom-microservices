@@ -12,7 +12,6 @@ import com.ecommerce.order.repository.OrderRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
@@ -20,6 +19,7 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.cloud.stream.function.StreamBridge;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -69,9 +69,9 @@ class OrderE2ETest {
     @MockitoBean
     private UserClient userClient;
 
-    // pas de broker RabbitMQ pendant les tests : placeOrder publierait sur localhost:5672
+    // pas de broker pendant les tests : placeOrder publierait via le binder Spring Cloud Stream
     @MockitoBean
-    private RabbitTemplate rabbitTemplate;
+    private StreamBridge streamBridge;
 
     @BeforeEach
     void setUp() {

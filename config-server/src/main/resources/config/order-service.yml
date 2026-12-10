@@ -1,11 +1,11 @@
 spring:
-  rabbitmq:
-    host: ${RABBITMQ_HOST:localhost}
-    port: ${RABBITMQ_PORT:5672}
-    username: ${RABBITMQ_USERNAME:guest}
-    password: ${RABBITMQ_PASSWORD:guest}
-    connection-timeout: 30000
-    virtual-host: ${RABBITMQ_VIRTUAL_HOST:guest}
+#  rabbitmq:
+#    host: ${RABBITMQ_HOST:localhost}
+#    port: ${RABBITMQ_PORT:5672}
+#    username: ${RABBITMQ_USERNAME:guest}
+#    password: ${RABBITMQ_PASSWORD:guest}
+#    connection-timeout: 30000
+#    virtual-host: ${RABBITMQ_VIRTUAL_HOST:guest}
   datasource:
     # Default "postgres" database (always present); order-service owns the "order_service" schema.
     # DB_URL : base cloud ; sans elle, PostgreSQL local du docker-compose
@@ -27,16 +27,31 @@ spring:
     properties:
       hibernate:
         default_schema: order_service
+
+  cloud:
+    stream:
+      bindings:
+        placeOrder-out-0:
+          destination : order.exchange.new
+          contentType: application/json
+      kafka:
+        binder:
+          brokers: localhost:9092
+#      rabbit:
+#        bindings:
+#          placeOrder-out-0:
+#            producer:
+#              routing-key-expression: "'order.key.new'"
 server:
   port: 8083
 
-rabbitmq:
-  exchange:
-    name: order.exchange
-  queue:
-    name: order.queue
-  routing:
-    key: order.key
+#rabbitmq:
+#  exchange:
+#    name: order.exchange
+#  queue:
+#    name: order.queue
+#  routing:
+#    key: order.key
 
 eureka:
   client:

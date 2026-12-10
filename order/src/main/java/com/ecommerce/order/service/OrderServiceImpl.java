@@ -10,8 +10,7 @@ import com.ecommerce.order.dto.OrderResponse;
 import com.ecommerce.order.exception.EmptyCartException;
 import com.ecommerce.order.mapper.OrderResponseMapper;
 import com.ecommerce.order.repository.OrderRepository;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.cloud.stream.function.StreamBridge;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -24,19 +23,22 @@ public class OrderServiceImpl implements OrderService {
     private final OrderRepository orderRepository;
     private final CartService cartService;
     private final OrderResponseMapper orderResponseMapper;
-    private final RabbitTemplate rabbitTemplate;
+    //private final RabbitTemplate rabbitTemplate;
 
-    @Value("${rabbitmq.exchange.name}")
-    private String exchangeName;
+    private final StreamBridge streamBridge;
 
-    @Value("${rabbitmq.routing.key}")
-    private String orderKey;
+//    @Value("${rabbitmq.exchange.name}")
+//    private String exchangeName;
+//
+//    @Value("${rabbitmq.routing.key}")
+//    private String orderKey;
 
-    public OrderServiceImpl(OrderRepository orderRepository, CartService cartService, OrderResponseMapper orderResponseMapper, RabbitTemplate rabbitTemplate) {
+    public OrderServiceImpl(OrderRepository orderRepository, CartService cartService, OrderResponseMapper orderResponseMapper, StreamBridge streamBridge/*RabbitTemplate rabbitTemplate*/) {
         this.orderRepository = orderRepository;
         this.cartService = cartService;
         this.orderResponseMapper = orderResponseMapper;
-        this.rabbitTemplate = rabbitTemplate;
+        //this.rabbitTemplate = rabbitTemplate;
+        this.streamBridge = streamBridge;
     }
 
     @Override
@@ -72,7 +74,8 @@ public class OrderServiceImpl implements OrderService {
                 order.getTotalAmount(),
                 order.getCreatedAt()
         );
-        rabbitTemplate.convertAndSend(exchangeName, orderKey, event);
+        //rabbitTemplate.convertAndSend(exchangeName, orderKey, event);
+        streamBridge.send("placeOrder-out-0", event);
         return orderResponseMapper.mapToOrderResponse(saved);
     }
 

@@ -16,8 +16,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
-import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.cloud.stream.function.StreamBridge;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -41,7 +40,7 @@ class OrderServiceTest {
     private OrderResponseMapper orderResponseMapper;
 
     @Mock
-    private RabbitTemplate rabbitTemplate;
+    private StreamBridge streamBridge;
 
     @InjectMocks
     private OrderServiceImpl orderService;
@@ -52,10 +51,6 @@ class OrderServiceTest {
 
     @BeforeEach
     void setUp() {
-        // champs @Value : non remplis par @InjectMocks (valeurs de rabbitmq.* dans order-service.yml)
-        ReflectionTestUtils.setField(orderService, "exchangeName", "order.exchange");
-        ReflectionTestUtils.setField(orderService, "orderKey", "order.key");
-
         cartItem = CartItem.builder()
                 .id(1L)
                 .userId("10")
@@ -100,7 +95,7 @@ class OrderServiceTest {
     }
 
     @Test
-    void placeOrder_shouldPublishOrderEventWithBoundRoutingKey() {
+    void placeOrder_shouldPublishOrderEventOnPlaceOrderBinding() {
         //given
         String userId = "10";
         when(cartService.getUserCartItems(userId)).thenReturn(Optional.of(List.of(cartItem)));
@@ -114,9 +109,9 @@ class OrderServiceTest {
         //when
         orderService.placeOrder(userId);
 
-        //then - routing key must match the queue binding (rabbitmq.routing.key: order.key)
+        //then - binding name must match spring.cloud.stream.bindings.placeOrder-out-0 in order-service.yml
         ArgumentCaptor<OrderCreatedEvent> captor = ArgumentCaptor.forClass(OrderCreatedEvent.class);
-        verify(rabbitTemplate).convertAndSend(eq("order.exchange"), eq("order.key"), captor.capture());
+        verify(streamBridge).send(eq("placeOrder-out-0"), captor.capture());
         OrderCreatedEvent event = captor.getValue();
         assertEquals(1L, event.getOrderId());
         assertEquals(userId, event.getUserId());
@@ -141,7 +136,7 @@ class OrderServiceTest {
         verify(cartService).getUserCartItems(userId);
         verify(orderRepository, never()).save(any(Order.class));
         verify(cartService, never()).clearCart(userId);
-        verifyNoInteractions(rabbitTemplate);
+        verifyNoInteractions(streamBridge);
     }
 
     @Test

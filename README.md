@@ -29,11 +29,11 @@ Backend e-commerce découpé en microservices Spring Boot : catalogue produits, 
 | `product/` | `product-service` | 8081 | PostgreSQL (JPA) | `/api/v1/products` |
 | `user/` | `user-service` | 8082 | MongoDB | `/api/v1/users` |
 | `order/` | `order-service` | 8083 | PostgreSQL (JPA + Flyway, schéma `order_service`) | `/api/v1/cart`, `/api/v1/orders` |
-| `notification/` | `notification` | 8086 | — (consomme `order.queue` sur RabbitMQ) | — |
+| `notification/` | `notification` | 8086 | — (consomme les événements de commande sur Kafka) | — |
 
 Chaque module est un **projet Maven indépendant** avec son propre `mvnw` (pas de POM parent).
 
-**Stack** : Java 21, Spring Boot 4.1.2, Spring Cloud 2025.1.4 (Config, Bus/RabbitMQ, Netflix Eureka, LoadBalancer), Spring Security, Spring Data JPA / MongoDB, Flyway, springdoc-openapi, Micrometer (Prometheus + Tracing Brave/Zipkin), Lombok, Jackson 3, JUnit 5, Mockito, Testcontainers.
+**Stack** : Java 21, Spring Boot 4.1.2, Spring Cloud 2025.1.4 (Config, Bus/RabbitMQ, Netflix Eureka, LoadBalancer, Stream/Kafka, Function), Spring Security, Spring Data JPA / MongoDB, Flyway, springdoc-openapi, Micrometer (Prometheus + Tracing Brave/Zipkin), Lombok, Jackson 3, JUnit 5, Mockito, Testcontainers.
 
 ## Démarrage
 
@@ -45,10 +45,11 @@ Chaque module est un **projet Maven indépendant** avec son propre `mvnw` (pas d
 
 | Service | Variables |
 |---|---|
-| order | `DB_URL` (défaut : PostgreSQL local, schéma `order_service`), `DB_USERNAME`, `DB_PASSWORD`, RabbitMQ |
+| order | `DB_URL` (défaut : PostgreSQL local, schéma `order_service`), `DB_USERNAME`, `DB_PASSWORD` |
 | product | `POSTGRES_URL`, `POSTGRES_USERNAME`, `POSTGRES_PASSWORD`, RabbitMQ |
 | user | `MONGODB_URI` (défaut : `mongodb://localhost:27017/user`), RabbitMQ |
-| config-server, notification | RabbitMQ |
+| config-server | RabbitMQ |
+| notification | — (Kafka sur `localhost:9092`, en dur) |
 
 RabbitMQ = `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USERNAME`, `RABBITMQ_PASSWORD`, `RABBITMQ_VIRTUAL_HOST` (défauts : broker local, `guest`).
 
@@ -57,7 +58,7 @@ Chaque module a un fichier **`.env`** (gitignoré, jamais commité) avec ses val
 ### Ordre de lancement
 
 ```bash
-docker compose up -d                 # racine : PostgreSQL 16, pgAdmin, RabbitMQ, Redis
+docker compose up -d                 # racine : PostgreSQL 16, pgAdmin, RabbitMQ, Redis, Kafka, kafka-ui
 (cd loki && docker compose up -d)    # observabilité : Loki, Alloy, Prometheus, Grafana, Zipkin
 
 cd config-server && ./mvnw spring-boot:run   # 1. configuration
@@ -110,10 +111,10 @@ L'utilisateur est identifié par l'en-tête **`X-User-ID`** (id MongoDB de user-
 
 Les prix stockés sont **unitaires** ; les totaux sont calculés `prix × quantité`. Produit ou utilisateur introuvable → 404.
 
-**Événement de commande** : après l'enregistrement, `placeOrder` publie un `OrderCreatedEvent` sur RabbitMQ, consommé par le service notification (voir [Communication asynchrone](#communication-asynchrone-rabbitmq)).
+**Événement de commande** : après l'enregistrement, `placeOrder` publie un `OrderCreatedEvent` sur Kafka, consommé par le service notification (voir [Kafka, Spring Cloud Function et Spring Cloud Stream](#kafka-spring-cloud-function-et-spring-cloud-stream)).
 
 ## Communication entre services avant Eureka
-![img_1.png](img_1.png)
+![Approches de communication entre services : IP en dur, DNS, load balancer, config server, service registry](img_1.png)
 
 ## Communication entre services avec Eureka
 - `order` appelle `product` et `user` via des **interfaces HTTP Spring** (`@HttpExchange`) construites sur un `RestClient` **`@LoadBalanced`** : les URL `http://PRODUCT-SERVICE` / `http://USER-SERVICE` sont résolues par Eureka.
@@ -127,7 +128,7 @@ Les prix stockés sont **unitaires** ; les totaux sont calculés `prix × quanti
 - **État des circuit breakers : non visible.** resilience4j 2.3.0 est écrit pour l'API health de Spring Boot 3, son indicateur ne se charge pas en Boot 4 : `/actuator/health` n'a pas d'entrée `circuitBreakers` (`registerHealthIndicator` et `management.health.circuitbreakers.enabled` sont sans effet). Un `HealthIndicator` maison et un logger d'événements avaient été écrits puis retirés ; resilience4j ne logue rien par lui-même. Seul le fallback logue en ERROR.
 - **Seul `addToCart` (`POST /api/v1/cart`) est protégé** : passer une commande, lire ou vider le panier appellent aussi user-service mais ne sont pas comptés.
 
-![img_2.png](img_2.png)
+![Propriétés du client Eureka et valeurs par défaut](img_2.png)
 
 ## API Gateway (Spring Cloud Gateway)
 
@@ -168,7 +169,7 @@ Les **filtres** interceptent les requêtes entrantes et les réponses :
 `LoggingFilter` et `JwtAuthFilter` sont dans `gateway/filter/`, désactivés (`@Component` commenté).
 
 ## Comparaison entre configuration yml et code java
-![api gateway routes yaml vs java code config.png](../../api%20gateway%20routes%20yaml%20vs%20java%20code%20config.png)
+![Routes de l'API gateway : configuration YAML ou code Java](api%20gateway%20routes%20yaml%20vs%20java%20code%20config.png)
 ### Mise en place dans ce projet
 - Module `gateway/` : Spring Cloud Gateway **server WebFlux** (réactif, Netty) sur le port **8080**. Spring Boot 4.2.0, contre 4.1.2 pour les autres modules.
 - **Configuration dans le config-server** (`config-server/src/main/resources/config/gateway.yml`), plus pratique : le `application.yaml` local ne contient que le nom et `spring.config.import`. Pour voir la configuration servie : http://localhost:8888/gateway/default.
@@ -307,6 +308,8 @@ Points d'attention :
 ## Communication asynchrone (RabbitMQ)
 
 ### Pourquoi ?
+![Techniques d'échange de données : requête/réponse, batch, files de messages, event streaming](techniques%20to%20send%20data.png)
+
 Au lieu que les services s'appellent directement (HTTP synchrone : l'appelant attend la réponse et échoue si la cible est en panne), ils passent par une **file de messages** gérée par un *broker*. Le producteur dépose le message et continue son travail ; le consommateur le traite quand il est disponible. Si le service cible est en panne, le message **reste dans la file** le temps qu'il revienne, puis il est traité.
 
 - **Découplage** : le producteur ne connaît pas les consommateurs (ni leur adresse, ni leur nombre) ; on peut en ajouter sans le modifier.
@@ -319,7 +322,6 @@ Au lieu que les services s'appellent directement (HTTP synchrone : l'appelant at
 Autres solutions : **Amazon SQS** (Simple Queue Service, file managée d'AWS, souvent couplée à SNS pour le *fan-out*), Apache **Kafka** (journal d'événements distribué, rejouable), Azure Service Bus, Google Pub/Sub.
 
 ### Exchange, bindings, queue
-![RabbitMQ exchange types.png](../../RabbitMQ%20exchange%20types.png)
 ```text
  producteur ──message + clé de routage──► EXCHANGE ──binding (clé / motif)──► QUEUE ──► consommateur
                                        (bureau de poste)                     (boîte aux lettres)
@@ -330,6 +332,7 @@ Autres solutions : **Amazon SQS** (Simple Queue Service, file managée d'AWS, so
 - Un message qu'aucun binding ne fait correspondre est **jeté sans erreur** (sauf option `mandatory` ou *alternate exchange*).
 
 ### Types d'exchange
+![Types d'exchange RabbitMQ](RabbitMQ%20exchange%20types.png)
 
 | Type | Routage | Exemple |
 |---|---|---|
@@ -341,6 +344,8 @@ Autres solutions : **Amazon SQS** (Simple Queue Service, file managée d'AWS, so
 RabbitMQ fournit aussi un *default exchange* (direct, sans nom) où chaque file est liée avec son propre nom : publier avec la clé `order.queue` dépose directement dans cette file.
 
 ### Mise en place dans ce projet
+> **Remplacé par Kafka + Spring Cloud Stream** (voir [chapitre suivant](#kafka-spring-cloud-function-et-spring-cloud-stream)) : le code RabbitMQ décrit ici est conservé en commentaire dans order et notification.
+
 Ajout d'un **service de notification** qui consomme les événements de commande publiés par order.
 
 ```text
@@ -386,6 +391,154 @@ RABBITMQ_VIRTUAL_HOST=<utilisateur>
 - Tous les services qui dépendent d'AMQP (Spring Cloud Bus compris) doivent pointer vers le **même** broker et le même vhost.
 - Chargement du `.env` : voir [Variables d'environnement](#variables-denvironnement) (notification et order le reçoivent aussi via les configurations de lancement IntelliJ).
 
+## Kafka, Spring Cloud Function et Spring Cloud Stream
+
+La communication asynchrone order → notification est passée de RabbitMQ à **Kafka**, via **Spring Cloud Stream** : le code ne dépend plus du broker, seul le *binder* (dépendance Maven) et la configuration YAML changent. Le code RabbitMQ est conservé en commentaire (`RabbitMQConfiguration`, `@RabbitListener`, `RabbitTemplate`).
+
+### Kafka
+**Apache Kafka** est une plateforme open source distribuée de **streaming d'événements**, sur le modèle **publish / subscribe**.
+
+Image : un groupe WhatsApp. Une personne envoie un message, tous les membres du groupe y ont accès ; le groupe est un **topic**. Les messages ne sont pas perdus : un membre déconnecté ne reçoit pas le message sur le moment, mais le reçoit à sa reconnexion (Kafka **conserve** les messages sur disque pendant une durée de rétention, qu'ils aient été lus ou non).
+
+**Modèles de messagerie**
+
+| Modèle | Principe | Broker « naturel » |
+|---|---|---|
+| **File** (*point-to-point*) | un message est consommé par **un seul** consommateur, puis retiré de la file | RabbitMQ (qui sait aussi faire du pub/sub avec les exchanges *fanout* / *topic*) |
+| **Publish / subscribe** | un message est diffusé à **plusieurs** consommateurs | Kafka (chaque *consumer group* reçoit tous les messages) |
+
+![Différences entre RabbitMQ et Kafka](differences%20kafka%20rabbitMQ.png)
+![Comparaison Kafka / RabbitMQ : stockage, consommateurs, ordre, débit](difference%20kafka%20rabbitMQ.png)
+
+**Kafka n'est pas une base de données** : on ne peut pas faire de requêtes pour rechercher des données, seulement lire un topic dans l'ordre à partir d'une position (offset).
+
+### Architecture et composants
+
+| Composant | Rôle |
+|---|---|
+| **Event** | action ou message envoyé à Kafka par le producer (clé facultative + valeur + en-têtes) |
+| **Producer** | application qui produit le message / l'événement (ici order) |
+| **Consumer** | application qui lit les messages dans Kafka (ici notification) |
+| **Topic** | canal qui reçoit les messages ; sépare les messages selon leur nature ou leur origine (ex. un topic des commandes) |
+| **Partition** | un topic est découpé en partitions, des journaux ordonnés et indépendants qui permettent de répartir la charge. L'ordre n'est garanti **qu'à l'intérieur d'une partition** |
+| **Offset** | indice (position) d'un message dans une partition. Chaque consumer group mémorise le sien : on peut **rejouer** des messages en revenant à un offset antérieur |
+| **Consumer group** | groupe de consommateurs qui se partagent un topic : chaque partition est lue par **un seul** membre du groupe. Un message est donc traité **une fois par groupe** ; deux groupes différents reçoivent chacun tous les messages |
+| **Consumer rebalancing** | redistribution des partitions entre les membres d'un groupe quand un consommateur rejoint ou quitte le groupe (arrêt, crash, nouvelle instance). Pendant le rebalancing, la consommation du groupe est brièvement suspendue |
+
+![Terminologie Kafka (analogie WhatsApp) : event, producer, consumer, topic, partition](kafka%20terminologie.png)
+![Terminologie Kafka (analogie WhatsApp) : consumer group, offset, broker, ZooKeeper](kafka%20terminologie%202.png)
+
+**Clé et partition** : la partition d'un message est choisie à partir du **hash de sa clé**. Tous les messages de même clé (par exemple `rider123`) vont dans la même partition, donc sont lus **dans l'ordre**. Sans clé, les messages sont répartis entre les partitions (pas d'ordre global). Plus de consommateurs que de partitions dans un groupe = des consommateurs inactifs.
+
+**Cluster et brokers** : un cluster Kafka est composé de plusieurs **brokers** (instances de Kafka) qui se répartissent les partitions et les répliquent (*replication factor*) pour tenir la charge et survivre à une panne. Le cluster a besoin d'un gestionnaire (élection des leaders de partition, métadonnées) : historiquement **ZooKeeper**, aujourd'hui le mode **KRaft** (*Kafka Raft*, consensus intégré à Kafka, ZooKeeper supprimé depuis Kafka 4.0). Le conteneur du projet tourne en KRaft, un seul nœud à la fois broker et controller.
+
+![Concepts Kafka : rétention, réplication, acquittement du producer, DLQ, Kafka Connect, Kafka Streams](kafka%20concepts.png)
+
+**Utilisations de Kafka** : messagerie, suivi d'activité d'un site web (*activity tracking*), métriques, agrégation de logs, *stream processing*, *event sourcing*, journal de commits (*commit log*).
+
+### Kafka en local (`docker-compose.yaml`)
+Services `kafka` (image `apache/kafka:4.1.2`, KRaft, port **9092** pour les applications, `kafka:29092` entre conteneurs, 3 partitions par défaut, volume `kafka_data`) et `kafka-ui` (interface web sur http://localhost:8087).
+
+```bash
+docker compose up -d kafka kafka-ui
+```
+
+Les scripts sont dans `/opt/kafka/bin/` dans l'image `apache/kafka` (les commandes courtes `kafka-topics` sans `.sh` sont celles des images Confluent). Depuis PowerShell, chaque commande peut être lancée directement avec `docker exec -it kafka …` ; ou ouvrir un shell dans le conteneur avec `docker exec -it kafka bash`.
+
+```bash
+# créer un topic (3 partitions, 1 réplique : un seul broker)
+docker exec -it kafka /opt/kafka/bin/kafka-topics.sh --create --topic orders --bootstrap-server localhost:9092 --partitions 3 --replication-factor 1
+# lister / décrire / supprimer
+docker exec -it kafka /opt/kafka/bin/kafka-topics.sh --list --bootstrap-server localhost:9092
+docker exec -it kafka /opt/kafka/bin/kafka-topics.sh --describe --topic orders --bootstrap-server localhost:9092
+docker exec -it kafka /opt/kafka/bin/kafka-topics.sh --delete --topic orders --bootstrap-server localhost:9092
+
+# envoyer des messages (une ligne = un message)
+docker exec -it kafka /opt/kafka/bin/kafka-console-producer.sh --topic orders --bootstrap-server localhost:9092
+# avec une clé : la saisie "user1:hello" envoie la valeur "hello" avec la clé "user1"
+docker exec -it kafka /opt/kafka/bin/kafka-console-producer.sh --topic orders --bootstrap-server localhost:9092 --property "parse.key=true" --property "key.separator=:"
+
+# lire depuis le début, éventuellement dans un consumer group
+docker exec -it kafka /opt/kafka/bin/kafka-console-consumer.sh --topic orders --from-beginning --bootstrap-server localhost:9092 --group my-group
+
+# état d'un consumer group
+docker exec -it kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group my-group
+```
+
+Sortie de `--describe` d'un topic : une ligne par partition, avec son **Leader** (broker qui la sert), ses **Replicas** (brokers qui en ont une copie) et l'**Isr** (*in-sync replicas*, copies à jour). Avec un seul broker, tout vaut `1`.
+
+Sortie de `--describe` d'un consumer group :
+
+```text
+GROUP     TOPIC   PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG  CONSUMER-ID              HOST        CLIENT-ID
+my-group  orders  0          1               1               0    console-consumer-7130…   /127.0.0.1  console-consumer
+my-group  orders  1          3               3               0    console-consumer-7130…   /127.0.0.1  console-consumer
+my-group  orders  2          10              10              0    console-consumer-df4d…   /127.0.0.1  console-consumer
+```
+
+| Colonne | Signification |
+|---|---|
+| `PARTITION` | partition du topic |
+| `CURRENT-OFFSET` | prochain offset que le groupe lira dans cette partition (dernière position commitée) |
+| `LOG-END-OFFSET` | offset du prochain message qui sera écrit dans la partition (nombre total de messages écrits) |
+| `LAG` | `LOG-END-OFFSET − CURRENT-OFFSET` : messages pas encore lus par le groupe (0 = à jour) |
+| `CONSUMER-ID`, `HOST`, `CLIENT-ID` | consommateur à qui la partition est assignée ; vides si le groupe n'a pas de membre actif (`Consumer group 'my-group' has no active members`) |
+
+Ici, deux consommateurs du même groupe se partagent les 3 partitions (l'un lit 0 et 1, l'autre 2).
+
+**Comportements observés**
+- Deux consommateurs **dans le même groupe** : chaque message n'est reçu que par **un seul** des deux (chacun lit ses partitions, d'où l'impression qu'ils consomment « à tour de rôle »).
+- Deux consommateurs **dans des groupes différents** : chacun reçoit **tous** les messages. Sans `--group`, le consommateur console crée un groupe aléatoire (`console-consumer-XXXX`) à chaque lancement.
+- Un **nouveau groupe** ne connaît pas encore d'offset : avec `--from-beginning`, il lit tout l'historique du topic, sinon seulement les nouveaux messages. Un groupe **existant** reprend là où il s'était arrêté (offset commité), `--from-beginning` est alors ignoré.
+- Kafka a beaucoup de propriétés (rétention, réplication, taille des messages, acquittements du producer…), réglables par topic, par broker ou par client.
+
+### Spring Cloud Function
+On écrit la logique métier sous forme de **fonctions Java standard**, déclarées comme beans :
+
+| Interface | Rôle | Binding Stream |
+|---|---|---|
+| `Supplier<T>` | produit des messages (appelé périodiquement par Stream) | `<nom>-out-0` |
+| `Function<T, R>` | reçoit un message et en renvoie un autre | `<nom>-in-0` → `<nom>-out-0` |
+| `Consumer<T>` | reçoit un message, ne renvoie rien | `<nom>-in-0` |
+
+La même fonction peut être exposée en HTTP, branchée sur Kafka ou RabbitMQ, ou déployée sur AWS Lambda, **par configuration**. Avantage : un code simple, sans le boilerplate contrôleur / service / listener, et **indépendant du broker**.
+
+### Spring Cloud Stream
+Spring Cloud Stream relie ces fonctions à un broker :
+- le **binder** (`spring-cloud-stream-binder-kafka` ou `-rabbit`) fait le lien avec le broker ; changer de broker = changer de dépendance et de configuration, pas de code ;
+- un **binding** (`<fonction>-in-0` / `-out-0`) associe une entrée ou une sortie à une **destination** (topic Kafka, exchange RabbitMQ) ;
+- la conversion du message (JSON ↔ objet Java) est faite selon le `contentType` et le type du paramètre de la fonction ;
+- la topologie (topic, exchange, file) est créée par le binder à partir du YAML : la configuration YAML **remplace** la configuration Java (beans `Queue` / `Exchange` / `Binding` de `RabbitMQConfiguration`, désormais commentés) ;
+- pour envoyer un message depuis du code impératif (un service appelé par un contrôleur, pas un `Supplier`), on utilise **`StreamBridge`**.
+
+### Mise en place dans ce projet
+
+```text
+ order-service :8083                                                     notification :8086
+ placeOrder() ──StreamBridge.send("placeOrder-out-0", OrderCreatedEvent)──► topic Kafka ──► Consumer<OrderCreatedEvent>
+                                                                         order.exchange.new    consumeOrderEvent
+                                                                                               (groupe notification-group)
+```
+
+| Élément | Où | Détail |
+|---|---|---|
+| Producteur | `order` : `OrderServiceImpl.placeOrder` | après l'enregistrement et le vidage du panier, `streamBridge.send("placeOrder-out-0", event)` (sans clé : pas d'ordre garanti entre commandes) |
+| Binding de sortie | `config-server/.../config/order-service.yml` | `spring.cloud.stream.bindings.placeOrder-out-0.destination: order.exchange.new`, `contentType: application/json`, `spring.cloud.stream.kafka.binder.brokers: localhost:9092`. Le nom passé à `StreamBridge` doit être **exactement** celui du binding, sinon Stream crée un binding non configuré (destination = le nom lui-même) |
+| Consommateur | `notification` : `consumer/OrderEventConsumer` | bean `Consumer<OrderCreatedEvent> consumeOrderEvent()` qui logue `Order event consumed …` |
+| Binding d'entrée | `notification/src/main/resources/application.yaml` | `spring.cloud.function.definition: consumeOrderEvent`, `bindings.consumeOrderEvent-in-0` : `destination: order.exchange.new`, `group: notification-group`, `contentType: application/json` ; brokers `localhost:9092` |
+| Dépendances | `order/pom.xml`, `notification/pom.xml` | `spring-cloud-stream` + `spring-cloud-stream-binder-kafka` (binder Rabbit, `spring-boot-starter-amqp` / `-rabbitmq` et, dans order, `spring-cloud-bus` commentés) ; notification a `spring-cloud-stream-test-binder` en test |
+
+- **Topic** : `order.exchange.new` (nom hérité de l'exchange RabbitMQ) est créé automatiquement par le binder au premier usage (`autoCreateTopics`, activé par défaut).
+- **Groupe nommé** (`notification-group`) : les offsets sont mémorisés, donc les commandes passées pendant que notification est arrêté sont lues à son redémarrage ; plusieurs instances de notification se partagent les partitions (chaque événement traité une fois). Sans `group`, Stream utilise un groupe anonyme qui ne lit que les nouveaux messages.
+- **Destination identique** des deux côtés : un nom différent ne provoque pas d'erreur, les messages partent simplement dans un autre topic.
+- Les **DTO** restent dupliqués dans `order/dto` et `notification/dto` (voir [Communication asynchrone](#communication-asynchrone-rabbitmq)).
+- **Tests** : dans order, `StreamBridge` est mocké (`@MockitoBean` dans les tests Spring, `@Mock` dans `OrderServiceTest`, qui vérifie le nom du binding et chaque champ de l'`OrderCreatedEvent`). Aucun test ne passe par un vrai Kafka.
+
+**Points d'attention**
+- L'événement est toujours envoyé **dans la transaction, avant le commit** (pas d'*outbox*) ; si Kafka est injoignable, l'envoi bloque jusqu'au délai du producer Kafka (`max.block.ms`, 60 s par défaut) avant d'échouer.
+- Le broker `localhost:9092` est écrit en dur dans les deux YAML (pas de variable d'environnement).
+- Spring Cloud Bus (rafraîchissement de configuration) passe toujours par RabbitMQ pour config-server, product et user ; il est désactivé dans order.
+
 ## Observabilité (`loki/`)
 
 | Outil | URL | Rôle |
@@ -397,7 +550,7 @@ RABBITMQ_VIRTUAL_HOST=<utilisateur>
 | Zipkin | http://localhost:9411 | Traces distribuées |
 
 - **Logs** : chaque service écrit `logs/<nom>-service.log` avec rotation par taille et par date (le motif d'archive doit contenir `%i`).
-![img.png](img.png)
+![Logging : SLF4J, Logback et sortie des logs](img.png)
 - **Grafana** : datasources Loki et Prometheus provisionnées depuis `loki/datasources/datasources.yml` (Prometheus a l'uid fixe `prometheus`). Les dashboards sont importés depuis l'interface et conservés dans le volume `grafana-data`. Pour un dashboard grafana.com (ex. 4701 « JVM (Micrometer) »), remplacer `${DS_PROMETHEUS}` par `prometheus` dans le JSON Model si l'import ne demande pas la datasource.
 - **Traces** : échantillonnage à 100 % dans les quatre applications, envoi vers Zipkin. La gateway doit elle aussi être à 100 % : sa décision d'échantillonnage est propagée aux services en aval (avec le défaut de 10 %, 9 requêtes sur 10 passées par la gateway ne seraient tracées nulle part). Dans Zipkin, filtrer par service ou par nom de span.
 - **Bruit exclu du tracing** (`config/ObservationConfig` dans chaque application) :
@@ -405,7 +558,7 @@ RABBITMQ_VIRTUAL_HOST=<utilisateur>
   - les observations Spring Security sans vraie requête parente (sinon chaque appel actuator exclu laisserait deux traces orphelines « security filterchain ») ;
   - les appels du client Eureka au serveur (`/eureka/**` : heartbeat et récupération du registre toutes les 30 s), y compris depuis la gateway.
 - le tracing permet d'afficher chaque requete d'un workflow dans des microservices pour savoir quel service fait quoi : span id execution du microservice - trace id execution de toute la requete
-  ![img_3.png](img_3.png)
+  ![Exemple de trace : un trace ID, un span par service](img_3.png)
 - Les appels order → product/user sont dans la même trace que la requête d'origine : le builder `RestClient` load-balancé (`order/config/ObservatoryConfiguration`) reçoit l'`ObservationRegistry`, chaque appel devient un span client enfant et les en-têtes de trace sont propagés. Exemple pour `POST /api/v1/orders` : span serveur order → span client `GET /api/v1/users/{id}` → span serveur user-service.
 
 ## Tests
@@ -417,7 +570,7 @@ cd <module> && ./mvnw test                     # unitaires + intégration (Docke
 
 - Unitaires (Mockito), tranches web (`@WebMvcTest`), intégration/E2E (`@SpringBootTest` + Testcontainers PostgreSQL / MongoDB, profil `test`, sans config-server).
 - Dans `order`, chaque `@SpringBootTest` désactive le client de configuration (`spring.cloud.config.enabled=false`) : sinon un config-server lancé en local est importé et remplace la configuration de test.
-- Dans `order`, `ProductClient` et `UserClient` sont mockés : product-service et user-service n'ont pas besoin de tourner. `RabbitTemplate` est aussi mocké : pas besoin de RabbitMQ (l'envoi de l'événement est vérifié dans `OrderServiceTest`).
+- Dans `order`, `ProductClient` et `UserClient` sont mockés : product-service et user-service n'ont pas besoin de tourner. `StreamBridge` est aussi mocké : pas besoin de Kafka (l'envoi de l'événement est vérifié dans `OrderServiceTest`).
 - Couverture mesurée avec JaCoCo à **100 % des lignes et des branches** sur order, product et user (plugin non déclaré dans les POM) :
   ```bash
   ./mvnw clean org.jacoco:jacoco-maven-plugin:0.8.12:prepare-agent test org.jacoco:jacoco-maven-plugin:0.8.12:report
@@ -436,6 +589,7 @@ cd <module> && ./mvnw test                     # unitaires + intégration (Docke
 9. **Circuit breaker** Resilience4j sur `addToCart` (un `HealthIndicator` compatible Boot 4 et un logger d'événements ont été essayés puis retirés).
 10. **Tolérance aux pannes** : retry dans order (erreurs réseau seulement) et dans la gateway, circuit breaker et fallback 503 dans la gateway, rate limiting (Resilience4j sur `/message`, Redis dans la gateway).
 11. **Communication asynchrone** : order publie un `OrderCreatedEvent` sur RabbitMQ à chaque commande (`order.exchange` → `order.queue`), consommé par le nouveau service notification ; broker CloudAMQP et bases cloud configurés par des fichiers `.env`.
+12. **Kafka, Spring Cloud Function et Spring Cloud Stream** : l'événement de commande passe par Kafka (conteneur KRaft + kafka-ui) ; order publie avec `StreamBridge`, notification consomme avec un `Consumer<OrderCreatedEvent>` ; code RabbitMQ commenté.
 
 ## À venir / points ouverts
 - API gateway : authentification JWT (`JwtAuthFilter` présent mais désactivé, validation du token à écrire).

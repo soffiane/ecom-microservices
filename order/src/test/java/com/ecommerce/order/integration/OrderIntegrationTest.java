@@ -13,7 +13,6 @@ import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -23,6 +22,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.cloud.stream.function.StreamBridge;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.web.client.ResourceAccessException;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -87,9 +87,9 @@ class OrderIntegrationTest {
     @MockitoBean
     private UserClient userClient;
 
-    // pas de broker RabbitMQ pendant les tests : placeOrder publierait sur localhost:5672
+    // pas de broker pendant les tests : placeOrder publierait via le binder Spring Cloud Stream
     @MockitoBean
-    private RabbitTemplate rabbitTemplate;
+    private StreamBridge streamBridge;
 
     @Autowired
     private CircuitBreakerRegistry circuitBreakerRegistry;
