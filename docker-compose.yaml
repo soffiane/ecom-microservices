@@ -154,6 +154,22 @@ services:
     networks:
       - ms_network
 
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2
+    container_name: keycloak
+    command: start-dev
+    ports:
+      - "8088:8080"
+    environment:
+      # KEYCLOAK_USER/PASSWORD = anciennes images (< 17), ignorées depuis
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    volumes:
+      # base H2 de start-dev (realms, utilisateurs) : sans volume, perdue à chaque recréation du conteneur
+      - keycloak_data:/opt/keycloak/data
+    networks:
+      - ms_network
+
 configs:
   rabbitmq-plugins:
     content: "[rabbitmq_management]."
@@ -168,6 +184,7 @@ volumes:
   user-db:
   redis_data:
   kafka_data:
+  keycloak_data:
 
 networks:
   ms_network:

@@ -114,7 +114,7 @@ Les prix stockés sont **unitaires** ; les totaux sont calculés `prix × quanti
 **Événement de commande** : après l'enregistrement, `placeOrder` publie un `OrderCreatedEvent` sur Kafka, consommé par le service notification (voir [Kafka, Spring Cloud Function et Spring Cloud Stream](#kafka-spring-cloud-function-et-spring-cloud-stream)).
 
 ## Communication entre services avant Eureka
-![Approches de communication entre services : IP en dur, DNS, load balancer, config server, service registry](img_1.png)
+![Approches de communication entre services : IP en dur, DNS, load balancer, config server, service registry](images/img_1.png)
 
 ## Communication entre services avec Eureka
 - `order` appelle `product` et `user` via des **interfaces HTTP Spring** (`@HttpExchange`) construites sur un `RestClient` **`@LoadBalanced`** : les URL `http://PRODUCT-SERVICE` / `http://USER-SERVICE` sont résolues par Eureka.
@@ -128,7 +128,7 @@ Les prix stockés sont **unitaires** ; les totaux sont calculés `prix × quanti
 - **État des circuit breakers : non visible.** resilience4j 2.3.0 est écrit pour l'API health de Spring Boot 3, son indicateur ne se charge pas en Boot 4 : `/actuator/health` n'a pas d'entrée `circuitBreakers` (`registerHealthIndicator` et `management.health.circuitbreakers.enabled` sont sans effet). Un `HealthIndicator` maison et un logger d'événements avaient été écrits puis retirés ; resilience4j ne logue rien par lui-même. Seul le fallback logue en ERROR.
 - **Seul `addToCart` (`POST /api/v1/cart`) est protégé** : passer une commande, lire ou vider le panier appellent aussi user-service mais ne sont pas comptés.
 
-![Propriétés du client Eureka et valeurs par défaut](img_2.png)
+![Propriétés du client Eureka et valeurs par défaut](images/img_2.png)
 
 ## API Gateway (Spring Cloud Gateway)
 
@@ -169,7 +169,7 @@ Les **filtres** interceptent les requêtes entrantes et les réponses :
 `LoggingFilter` et `JwtAuthFilter` sont dans `gateway/filter/`, désactivés (`@Component` commenté).
 
 ## Comparaison entre configuration yml et code java
-![Routes de l'API gateway : configuration YAML ou code Java](api%20gateway%20routes%20yaml%20vs%20java%20code%20config.png)
+![Routes de l'API gateway : configuration YAML ou code Java](images/api%20gateway%20routes%20yaml%20vs%20java%20code%20config.png)
 ### Mise en place dans ce projet
 - Module `gateway/` : Spring Cloud Gateway **server WebFlux** (réactif, Netty) sur le port **8080**. Spring Boot 4.2.0, contre 4.1.2 pour les autres modules.
 - **Configuration dans le config-server** (`config-server/src/main/resources/config/gateway.yml`), plus pratique : le `application.yaml` local ne contient que le nom et `spring.config.import`. Pour voir la configuration servie : http://localhost:8888/gateway/default.
@@ -308,7 +308,7 @@ Points d'attention :
 ## Communication asynchrone (RabbitMQ)
 
 ### Pourquoi ?
-![Techniques d'échange de données : requête/réponse, batch, files de messages, event streaming](techniques%20to%20send%20data.png)
+![Techniques d'échange de données : requête/réponse, batch, files de messages, event streaming](images/techniques%20to%20send%20data.png)
 
 Au lieu que les services s'appellent directement (HTTP synchrone : l'appelant attend la réponse et échoue si la cible est en panne), ils passent par une **file de messages** gérée par un *broker*. Le producteur dépose le message et continue son travail ; le consommateur le traite quand il est disponible. Si le service cible est en panne, le message **reste dans la file** le temps qu'il revienne, puis il est traité.
 
@@ -332,7 +332,7 @@ Autres solutions : **Amazon SQS** (Simple Queue Service, file managée d'AWS, so
 - Un message qu'aucun binding ne fait correspondre est **jeté sans erreur** (sauf option `mandatory` ou *alternate exchange*).
 
 ### Types d'exchange
-![Types d'exchange RabbitMQ](RabbitMQ%20exchange%20types.png)
+![Types d'exchange RabbitMQ](images/RabbitMQ%20exchange%20types.png)
 
 | Type | Routage | Exemple |
 |---|---|---|
@@ -407,8 +407,8 @@ Image : un groupe WhatsApp. Une personne envoie un message, tous les membres du 
 | **File** (*point-to-point*) | un message est consommé par **un seul** consommateur, puis retiré de la file | RabbitMQ (qui sait aussi faire du pub/sub avec les exchanges *fanout* / *topic*) |
 | **Publish / subscribe** | un message est diffusé à **plusieurs** consommateurs | Kafka (chaque *consumer group* reçoit tous les messages) |
 
-![Différences entre RabbitMQ et Kafka](differences%20kafka%20rabbitMQ.png)
-![Comparaison Kafka / RabbitMQ : stockage, consommateurs, ordre, débit](difference%20kafka%20rabbitMQ.png)
+![Différences entre RabbitMQ et Kafka](images/differences%20kafka%20rabbitMQ.png)
+![Comparaison Kafka / RabbitMQ : stockage, consommateurs, ordre, débit](images/difference%20kafka%20rabbitMQ.png)
 
 **Kafka n'est pas une base de données** : on ne peut pas faire de requêtes pour rechercher des données, seulement lire un topic dans l'ordre à partir d'une position (offset).
 
@@ -425,14 +425,14 @@ Image : un groupe WhatsApp. Une personne envoie un message, tous les membres du 
 | **Consumer group** | groupe de consommateurs qui se partagent un topic : chaque partition est lue par **un seul** membre du groupe. Un message est donc traité **une fois par groupe** ; deux groupes différents reçoivent chacun tous les messages |
 | **Consumer rebalancing** | redistribution des partitions entre les membres d'un groupe quand un consommateur rejoint ou quitte le groupe (arrêt, crash, nouvelle instance). Pendant le rebalancing, la consommation du groupe est brièvement suspendue |
 
-![Terminologie Kafka (analogie WhatsApp) : event, producer, consumer, topic, partition](kafka%20terminologie.png)
-![Terminologie Kafka (analogie WhatsApp) : consumer group, offset, broker, ZooKeeper](kafka%20terminologie%202.png)
+![Terminologie Kafka (analogie WhatsApp) : event, producer, consumer, topic, partition](images/kafka%20terminologie.png)
+![Terminologie Kafka (analogie WhatsApp) : consumer group, offset, broker, ZooKeeper](images/kafka%20terminologie%202.png)
 
 **Clé et partition** : la partition d'un message est choisie à partir du **hash de sa clé**. Tous les messages de même clé (par exemple `rider123`) vont dans la même partition, donc sont lus **dans l'ordre**. Sans clé, les messages sont répartis entre les partitions (pas d'ordre global). Plus de consommateurs que de partitions dans un groupe = des consommateurs inactifs.
 
 **Cluster et brokers** : un cluster Kafka est composé de plusieurs **brokers** (instances de Kafka) qui se répartissent les partitions et les répliquent (*replication factor*) pour tenir la charge et survivre à une panne. Le cluster a besoin d'un gestionnaire (élection des leaders de partition, métadonnées) : historiquement **ZooKeeper**, aujourd'hui le mode **KRaft** (*Kafka Raft*, consensus intégré à Kafka, ZooKeeper supprimé depuis Kafka 4.0). Le conteneur du projet tourne en KRaft, un seul nœud à la fois broker et controller.
 
-![Concepts Kafka : rétention, réplication, acquittement du producer, DLQ, Kafka Connect, Kafka Streams](kafka%20concepts.png)
+![Concepts Kafka : rétention, réplication, acquittement du producer, DLQ, Kafka Connect, Kafka Streams](images/kafka%20concepts.png)
 
 **Utilisations de Kafka** : messagerie, suivi d'activité d'un site web (*activity tracking*), métriques, agrégation de logs, *stream processing*, *event sourcing*, journal de commits (*commit log*).
 
@@ -550,7 +550,7 @@ Spring Cloud Stream relie ces fonctions à un broker :
 | Zipkin | http://localhost:9411 | Traces distribuées |
 
 - **Logs** : chaque service écrit `logs/<nom>-service.log` avec rotation par taille et par date (le motif d'archive doit contenir `%i`).
-![Logging : SLF4J, Logback et sortie des logs](img.png)
+![Logging : SLF4J, Logback et sortie des logs](images/img.png)
 - **Grafana** : datasources Loki et Prometheus provisionnées depuis `loki/datasources/datasources.yml` (Prometheus a l'uid fixe `prometheus`). Les dashboards sont importés depuis l'interface et conservés dans le volume `grafana-data`. Pour un dashboard grafana.com (ex. 4701 « JVM (Micrometer) »), remplacer `${DS_PROMETHEUS}` par `prometheus` dans le JSON Model si l'import ne demande pas la datasource.
 - **Traces** : échantillonnage à 100 % dans les quatre applications, envoi vers Zipkin. La gateway doit elle aussi être à 100 % : sa décision d'échantillonnage est propagée aux services en aval (avec le défaut de 10 %, 9 requêtes sur 10 passées par la gateway ne seraient tracées nulle part). Dans Zipkin, filtrer par service ou par nom de span.
 - **Bruit exclu du tracing** (`config/ObservationConfig` dans chaque application) :
@@ -558,7 +558,7 @@ Spring Cloud Stream relie ces fonctions à un broker :
   - les observations Spring Security sans vraie requête parente (sinon chaque appel actuator exclu laisserait deux traces orphelines « security filterchain ») ;
   - les appels du client Eureka au serveur (`/eureka/**` : heartbeat et récupération du registre toutes les 30 s), y compris depuis la gateway.
 - le tracing permet d'afficher chaque requete d'un workflow dans des microservices pour savoir quel service fait quoi : span id execution du microservice - trace id execution de toute la requete
-  ![Exemple de trace : un trace ID, un span par service](img_3.png)
+  ![Exemple de trace : un trace ID, un span par service](images/img_3.png)
 - Les appels order → product/user sont dans la même trace que la requête d'origine : le builder `RestClient` load-balancé (`order/config/ObservatoryConfiguration`) reçoit l'`ObservationRegistry`, chaque appel devient un span client enfant et les en-têtes de trace sont propagés. Exemple pour `POST /api/v1/orders` : span serveur order → span client `GET /api/v1/users/{id}` → span serveur user-service.
 
 ## Tests
