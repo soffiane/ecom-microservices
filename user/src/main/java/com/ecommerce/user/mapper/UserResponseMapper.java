@@ -18,6 +18,7 @@ public class UserResponseMapper {
                 .email(user.getEmail())
                 .phone(user.getPhone())
                 .address(populateAddressDto(user.getAddress()))
+                .keycloakId(user.getKeycloakId())
                 .build();
     }
 

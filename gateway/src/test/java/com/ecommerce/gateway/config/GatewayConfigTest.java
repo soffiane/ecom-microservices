@@ -42,7 +42,8 @@ import static org.mockito.Mockito.when;
 // ne correspond pas au chemin public court ou si une réécriture est fausse. Config-server et Eureka désactivés.
 @SpringBootTest(properties = {
         "eureka.client.enabled=false",
-        "spring.cloud.config.enabled=false"
+        "spring.cloud.config.enabled=false",
+        "spring.security.oauth2.resourceserver.jwt.issuer-uri=http://localhost:8088/realms/ecom-app"
 })
 class GatewayConfigTest {
 
@@ -55,8 +56,9 @@ class GatewayConfigTest {
     @Autowired
     private CircuitBreakerRegistry circuitBreakerRegistry;
 
-    // pas de Redis pendant les tests : le rate limiter de la route product est simulé (autorise par défaut)
-    @MockitoBean
+    // pas de Redis pendant les tests : le rate limiter de la route product est simulé (autorise par défaut).
+    // Remplacé par nom : selon le classpath du lanceur, un second bean "redisRateLimiter" peut être visible
+    @MockitoBean(name = "redisRateLimiter")
     private RedisRateLimiter rateLimiter;
 
     @BeforeEach

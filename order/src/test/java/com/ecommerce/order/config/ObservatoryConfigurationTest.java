@@ -6,14 +6,20 @@ import io.micrometer.observation.ObservationRegistry;
 import io.micrometer.tracing.Tracer;
 import io.micrometer.tracing.propagation.Propagator;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpHeaders;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.headerDoesNotExist;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
@@ -51,6 +57,47 @@ class ObservatoryConfigurationTest {
                 .filter(context -> "http.client.requests".equals(context.getName()))
                 .toList();
         assertEquals(1, clientCalls.size());
-        assertSame(parent, clientCalls.get(0).getParentObservation());
+        assertSame(parent, clientCalls.getFirst().getParentObservation());
+    }
+
+    @Test
+    void loadBalancedRestClientBuilder_shouldForwardAuthorizationHeaderOfCurrentRequest() {
+        //given
+        RestClient.Builder builder = new ObservatoryConfiguration(ObservationRegistry.NOOP, Tracer.NOOP, Propagator.NOOP)
+                .loadBalancedRestClientBuilder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        server.expect(requestTo("http://USER-SERVICE/api/v1/users/1"))
+                .andExpect(header(HttpHeaders.AUTHORIZATION, "Bearer client-token"))
+                .andRespond(withSuccess());
+        MockHttpServletRequest incoming = new MockHttpServletRequest();
+        incoming.addHeader(HttpHeaders.AUTHORIZATION, "Bearer client-token");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(incoming));
+
+        //when
+        try {
+            builder.build().get().uri("http://USER-SERVICE/api/v1/users/1").retrieve().toBodilessEntity();
+        } finally {
+            RequestContextHolder.resetRequestAttributes();
+        }
+
+        //then
+        server.verify();
+    }
+
+    @Test
+    void loadBalancedRestClientBuilder_shouldNotAddAuthorizationOutsideHttpRequest() {
+        //given
+        RestClient.Builder builder = new ObservatoryConfiguration(ObservationRegistry.NOOP, Tracer.NOOP, Propagator.NOOP)
+                .loadBalancedRestClientBuilder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        server.expect(requestTo("http://USER-SERVICE/api/v1/users/1"))
+                .andExpect(headerDoesNotExist(HttpHeaders.AUTHORIZATION))
+                .andRespond(withSuccess());
+
+        //when
+        builder.build().get().uri("http://USER-SERVICE/api/v1/users/1").retrieve().toBodilessEntity();
+
+        //then
+        server.verify();
     }
 }

@@ -1,5 +1,6 @@
 package com.ecommerce.user.controller;
 
+import com.ecommerce.user.dto.OnCreate;
 import com.ecommerce.user.dto.UserRequest;
 import com.ecommerce.user.dto.UserResponse;
 import com.ecommerce.user.mapper.UserResponseMapper;
@@ -11,10 +12,12 @@ import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
+import jakarta.validation.groups.Default;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -42,14 +45,19 @@ public class UserController {
 
     @PostMapping
     @Operation(summary = "Create a user",
-            description = "Email must be unique. The `role` is taken from the request as-is.")
+            description = "Creates the Keycloak account (`username`, `password`, client role USER), then saves the user. "
+                    + "Email must be unique. The `role` is taken from the request as-is.")
     @ApiResponse(responseCode = "201", description = "User created")
     @ApiResponse(responseCode = "400", description = "Validation failed (body uses the default Spring Boot error format)",
             content = @Content)
-    @ApiResponse(responseCode = "409", description = "Email already used by another user",
+    @ApiResponse(responseCode = "409", description = "Email already used by another user, or username/email already taken in Keycloak",
             content = @Content(mediaType = "text/plain",
                     schema = @Schema(type = "string", example = "Email already exists")))
-    public ResponseEntity<UserResponse> createUser(@RequestBody @Valid UserRequest user) {
+    @ApiResponse(responseCode = "502", description = "Keycloak rejected the call (admin account or client misconfigured)",
+            content = @Content(mediaType = "text/plain", schema = @Schema(type = "string", example = "Identity provider error")))
+    @ApiResponse(responseCode = "503", description = "Keycloak unreachable",
+            content = @Content(mediaType = "text/plain", schema = @Schema(type = "string", example = "Identity provider unavailable")))
+    public ResponseEntity<UserResponse> createUser(@RequestBody @Validated({Default.class, OnCreate.class}) UserRequest user) {
         log.info("Creating user with email {}", user.getEmail());
         return ResponseEntity.status(HttpStatus.CREATED).body(userService.addUser(user));
     }

@@ -7,3 +7,23 @@ spring:
     mongodb:
       # creates the unique index on users.email (@Indexed(unique = true))
       auto-index-creation: true
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          # décodeur créé paresseusement : aucun appel à Keycloak pendant les tests (@WithMockUser)
+          issuer-uri: http://localhost:8088/realms/ecom-app
+
+# KeycloakAdminService : valeurs factices, aucun appel à Keycloak pendant les tests
+keycloak:
+  admin:
+    server:
+      url: http://localhost:8088
+    realm: ecom-app
+    client:
+      id: admin-cli
+    username: test-admin
+    password: test-password
+  app:
+    client:
+      uid: test-client-uuid

@@ -8,8 +8,11 @@ import org.springframework.cloud.client.loadbalancer.LoadBalanced;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.client.ClientHttpRequestInterceptor;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 
 @Configuration
 public class ObservatoryConfiguration {
@@ -45,7 +48,10 @@ public class ObservatoryConfiguration {
                 if (context != null) {
                     propagator.inject(context,
                             request.getHeaders(),
-                            (carrier, key, value) -> carrier.add(key, value));
+                            (carrier, key, value) -> {
+                                assert carrier != null;
+                                carrier.add(key, value);
+                            });
                 }
             }
             return execution.execute(request, body);
@@ -55,10 +61,26 @@ public class ObservatoryConfiguration {
     // builder load-balancé (résolution des noms Eureka), réservé à ProductClient et UserClient.
     // observationRegistry : chaque appel devient un span enfant de la requête en cours et les en-têtes
     // de trace sont propagés, donc order → product/user apparaissent dans la même trace.
+    // + transmet le JWT reçu par order (Authorization) : user-service l'exige, même derrière la gateway
     @Bean
     @LoadBalanced
     public RestClient.Builder loadBalancedRestClientBuilder() {
-        return RestClient.builder().observationRegistry(observationRegistry);
+        return RestClient.builder()
+                .observationRegistry(observationRegistry)
+                .requestInterceptor(authorizationPropagationInterceptor());
+    }
+
+    // lit la requête HTTP en cours (même thread : le @Retry de addToCart est synchrone) ; hors requête, rien n'est ajouté
+    static ClientHttpRequestInterceptor authorizationPropagationInterceptor() {
+        return (request, body, execution) -> {
+            if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes attributes) {
+                String authorization = attributes.getRequest().getHeader(HttpHeaders.AUTHORIZATION);
+                if (authorization != null && !request.getHeaders().containsHeader(HttpHeaders.AUTHORIZATION)) {
+                    request.getHeaders().set(HttpHeaders.AUTHORIZATION, authorization);
+                }
+            }
+            return execution.execute(request, body);
+        };
     }
 
 

@@ -7,12 +7,21 @@ import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import lombok.ToString;
 
 @Data
 @Builder
 @NoArgsConstructor
 @AllArgsConstructor
 public class UserRequest {
+
+    // envoyés à Keycloak à la création (KeycloakAdminService), jamais stockés dans MongoDB ; ignorés au PUT
+    @NotBlank(message = "Username is required", groups = OnCreate.class)
+    private String username;
+
+    @NotBlank(message = "Password is required", groups = OnCreate.class)
+    @ToString.Exclude
+    private String password;
 
     @NotBlank(message = "First name is required")
     private String firstName;

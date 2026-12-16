@@ -8,11 +8,13 @@ import com.ecommerce.user.mapper.UserResponseMapper;
 import com.ecommerce.user.model.User;
 import com.ecommerce.user.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
 import java.util.Optional;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class UserServiceImpl implements UserService {
@@ -21,6 +23,7 @@ public class UserServiceImpl implements UserService {
     private final UserResponseMapper userResponseMapper;
     private final UserRequestMapper userRequestMapper;
     private final AddressMapper addressMapper;
+    private final KeycloakAdminService keycloakAdminService;
 
     @Override
     public List<User> findAll() {
@@ -31,8 +34,27 @@ public class UserServiceImpl implements UserService {
 
     @Override
     public UserResponse addUser(UserRequest userRequest) {
-        User user = userRequestMapper.mapToUserRequest(userRequest);
-        return userResponseMapper.mapToUserResponse(userRepository.save(user));
+        // Keycloak d'abord : s'il refuse (username déjà pris…), rien n'est enregistré dans MongoDB
+        String keycloakUserId = keycloakAdminService.createNewUser(userRequest);
+        try {
+            User user = userRequestMapper.mapToUserRequest(userRequest);
+            user.setKeycloakId(keycloakUserId);
+            keycloakAdminService.assignClientRoleToUser("USER", keycloakUserId);
+            return userResponseMapper.mapToUserResponse(userRepository.save(user));
+        } catch (RuntimeException ex) {
+            // compensation : sans elle, le compte Keycloak resterait orphelin et chaque nouvel essai prendrait un 409
+            deleteKeycloakUser(keycloakUserId, ex);
+            throw ex;
+        }
+    }
+
+    private void deleteKeycloakUser(String keycloakUserId, RuntimeException cause) {
+        try {
+            keycloakAdminService.deleteUser(keycloakUserId);
+        } catch (RuntimeException deleteEx) {
+            log.error("Could not delete orphan Keycloak user {}, delete it manually", keycloakUserId, deleteEx);
+            cause.addSuppressed(deleteEx);
+        }
     }
 
     @Override

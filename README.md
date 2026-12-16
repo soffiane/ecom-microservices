@@ -47,7 +47,7 @@ Chaque module est un **projet Maven indépendant** avec son propre `mvnw` (pas d
 |---|---|
 | order | `DB_URL` (défaut : PostgreSQL local, schéma `order_service`), `DB_USERNAME`, `DB_PASSWORD` |
 | product | `POSTGRES_URL`, `POSTGRES_USERNAME`, `POSTGRES_PASSWORD`, RabbitMQ |
-| user | `MONGODB_URI` (défaut : `mongodb://localhost:27017/user`), RabbitMQ |
+| user | `MONGODB_URI` (défaut : `mongodb://localhost:27017/user`), RabbitMQ, Keycloak : `KEYCLOAK_URL` (défaut `http://localhost:8088`), `KEYCLOAK_REALM` (défaut `ecom-app`), `KEYCLOAK_ADMIN_CLIENT_ID` (défaut `admin-cli`), `KEYCLOAK_ADMIN_USERNAME`, `KEYCLOAK_ADMIN_PASSWORD`, `KEYCLOAK_APP_CLIENT_UID` (UUID interne du client `oauth2-pkce`) |
 | config-server | RabbitMQ |
 | notification | — (Kafka sur `localhost:9092`, en dur) |
 
@@ -58,7 +58,7 @@ Chaque module a un fichier **`.env`** (gitignoré, jamais commité) avec ses val
 ### Ordre de lancement
 
 ```bash
-docker compose up -d                 # racine : PostgreSQL 16, pgAdmin, RabbitMQ, Redis, Kafka, kafka-ui
+docker compose up -d                 # racine : PostgreSQL 16, pgAdmin, RabbitMQ, Redis, Kafka, kafka-ui, Keycloak
 (cd loki && docker compose up -d)    # observabilité : Loki, Alloy, Prometheus, Grafana, Zipkin
 
 cd config-server && ./mvnw spring-boot:run   # 1. configuration
@@ -95,9 +95,13 @@ Swagger UI sur chaque service : `http://localhost:<port>/swagger-ui.html` (spec 
 | Méthode | Chemin | Description |
 |---|---|---|
 | GET | `/` | Liste des utilisateurs |
-| POST | `/` | Créer un utilisateur (email unique) |
+| POST | `/` | Créer un utilisateur (email unique) et son compte Keycloak |
 | GET | `/{id}` | Utilisateur par id |
 | PUT | `/{id}` | Remplacer un utilisateur (adresse comprise) |
+
+**Rôle** (`role`, enum `UserRole`) : `ADMIN` ou `CUSTOMER` (par défaut `CUSTOMER`), sensible à la casse. Un rôle inconnu ou un JSON mal formé renvoie **400** « Malformed request body », et rien n'est enregistré.
+
+**Création et Keycloak** : `POST` exige en plus `username` et `password` (400 sinon ; ignorés au `PUT`, jamais stockés dans MongoDB). Le compte est d'abord créé dans Keycloak avec le rôle client `USER` de `oauth2-pkce`, puis l'utilisateur est enregistré avec son `keycloakId` ; si l'une des étapes suivantes échoue, le compte Keycloak est supprimé. Réponses en cas d'erreur Keycloak : **409** username ou email déjà pris, **502** « Identity provider error » (compte admin ou client mal configuré, détail dans les logs), **503** Keycloak injoignable.
 
 ### order-service (`/api/v1/cart`, `/api/v1/orders`)
 L'utilisateur est identifié par l'en-tête **`X-User-ID`** (id MongoDB de user-service).
@@ -138,6 +142,9 @@ Sans gateway, chaque client doit gérer seul plusieurs problèmes :
 - **gérer la sécurité et l'authentification** auprès de chaque service ;
 - **maîtriser les URL exposées** : sans gateway, tous les endpoints de tous les services sont publics ;
 - **centraliser les appels d'API** vers des services qui ont chacun leur propre URL.
+
+### Sécurité
+La gateway valide le JWT Keycloak de chaque requête et vérifie les rôles par route : voir [Sécurité avec Keycloak](#sécurité-avec-keycloak).
 
 ### C'est quoi ?
 Un **point d'entrée unique** placé devant les microservices. Le client ne connaît que la gateway, pas l'architecture sous-jacente. On peut la voir comme un **reverse proxy** qui route chaque appel vers le bon service.
@@ -539,6 +546,152 @@ Spring Cloud Stream relie ces fonctions à un broker :
 - Le broker `localhost:9092` est écrit en dur dans les deux YAML (pas de variable d'environnement).
 - Spring Cloud Bus (rafraîchissement de configuration) passe toujours par RabbitMQ pour config-server, product et user ; il est désactivé dans order.
 
+## Sécurité avec Keycloak
+
+### Principe
+[Keycloak](https://www.keycloak.org/) est le serveur d'identité : il gère les comptes, la connexion et délivre les **tokens JWT**. Les services ne voient jamais de mot de passe ; ils vérifient seulement la signature et le contenu du token.
+
+En général, on branche Keycloak sur la **gateway**, qui fait toutes les vérifications en amont : token valide, puis rôle requis par la route. Les services derrière restent simples. Ici :
+- la **gateway** vérifie le token et les rôles de chaque route ;
+- **user-service** vérifie aussi le token lui-même (sans contrôle de rôle), car il est joignable directement sur le port 8082 et crée des comptes Keycloak ;
+- **product** et **order** ne vérifient rien : ils comptent sur la gateway (en déploiement, seuls la gateway et Keycloak devraient être exposés).
+
+```text
+ client ──(1) connexion──► Keycloak :8088 ──(2) JWT──► client
+ client ──(3) Authorization: Bearer <JWT>──► gateway :8080 ──► services
+                                                │
+                              vérifie la signature (clés publiques du realm)
+                              et le rôle requis par la route
+```
+
+### Keycloak en local
+Le service `keycloak` du `docker-compose.yaml` racine (image `quay.io/keycloak/keycloak`, mode `start-dev`) écoute sur **http://localhost:8088**. Le compte administrateur initial du realm `master` est défini dans le `docker-compose.yaml` (`KC_BOOTSTRAP_ADMIN_*`, valeurs de développement uniquement). La base de `start-dev` (realms, utilisateurs) est gardée dans le volume `keycloak_data` : elle survit à `docker compose up --force-recreate`, pas à `docker compose down -v`.
+
+### Configuration du realm `ecom-app`
+Tout se fait dans la console d'administration (http://localhost:8088, realm `ecom-app`).
+
+| Client | Type | Rôle dans le projet |
+|---|---|---|
+| `oauth2-pkce` | public (pas de secret), Standard flow activé | **Connexion des clients finaux** (Authorization Code + PKCE). Porte les **rôles client** `USER`, `PRODUCT`, `ORDER` lus par la gateway. Valid redirect URIs : les URL de retour des outils utilisés (`https://oauth.pstmn.io/v1/callback` pour Postman, `http://localhost:5173` et `http://localhost:5173/*` pour un frontend Vite) ; Web origins : `http://localhost:5173`. |
+| `admin-cli` | client fourni par Keycloak, public, Direct access grants activé | Utilisé **uniquement par user-service** pour obtenir un token d'administration. Ne sert jamais à la connexion d'un utilisateur (il n'a aucune redirect URI). |
+| `realm-management` | client fourni par Keycloak | On ne s'y connecte pas : il **contient les rôles d'administration** (`manage-users`, `view-users`, `query-users`, `view-clients`…). |
+
+Comptes :
+- **les utilisateurs de l'application** reçoivent un rôle client de `oauth2-pkce` (Users → utilisateur → Role mapping → Assign role → *Filter by clients*). Ceux créés par l'application reçoivent `USER` automatiquement ;
+- **le compte technique de user-service** (`KEYCLOAK_ADMIN_USERNAME` / `KEYCLOAK_ADMIN_PASSWORD`) reçoit les rôles `manage-users`, `view-users`, `query-users` et `view-clients` du client `realm-management`.
+
+Client scopes (Clients → client → *Client scopes*), à garder en **Default** :
+- `roles` : ajoute les rôles dans le token (`resource_access`, `realm_access`) ;
+- `basic` : ajoute le claim `sub` (identifiant de l'utilisateur). Sans lui, l'API d'administration répond **401** au token de `admin-cli`.
+
+### Rôles dans le token et accès aux endpoints
+Keycloak place les rôles client dans le claim `resource_access` du token :
+
+```json
+{
+  "iss": "http://localhost:8088/realms/ecom-app",
+  "azp": "oauth2-pkce",
+  "resource_access": {
+    "oauth2-pkce": { "roles": ["USER", "ORDER"] }
+  }
+}
+```
+
+La gateway (`gateway/.../config/SecurityConfig`) récupère `resource_access.oauth2-pkce.roles` et les transforme en autorités Spring `ROLE_USER`, `ROLE_ORDER`… (aucun rôle si le claim manque). Elle vérifie le token avec les clés publiques du realm (`spring.security.oauth2.resourceserver.jwt.issuer-uri` dans `gateway.yml`), puis applique :
+
+| Chemin | Accès |
+|---|---|
+| `POST /users` | public (inscription) |
+| `/users/**` (autres méthodes) | rôle `USER` |
+| `/products/**` | rôle `PRODUCT` |
+| `/orders/**`, `/cart/**` | rôle `ORDER` |
+| `/eureka/**` | public (tableau de bord Eureka) |
+| tout autre chemin | token valide, sans rôle particulier |
+
+Sans token ou avec un token invalide : **401** ; token valide sans le rôle requis : **403**.
+
+user-service vérifie aussi le token (même `issuer-uri`) sur tout `/api/v1/**` sauf l'inscription, sans contrôle de rôle : order-service l'appelle avec le token de l'utilisateur (il transmet le header `Authorization` reçu), et cet utilisateur a `ORDER` mais pas forcément `USER`.
+
+### Obtenir un token (Postman)
+Onglet *Authorization* de la requête ou de la collection, type **OAuth 2.0**, puis *Get New Access Token* :
+
+| Champ | Valeur |
+|---|---|
+| Grant type | Authorization Code (With PKCE) |
+| Callback URL | `https://oauth.pstmn.io/v1/callback` (case *Authorize using browser* cochée) |
+| Auth URL | `http://localhost:8088/realms/ecom-app/protocol/openid-connect/auth` |
+| Access Token URL | `http://localhost:8088/realms/ecom-app/protocol/openid-connect/token` |
+| Client ID | `oauth2-pkce` |
+| Client Secret | vide |
+| Code Challenge Method | SHA-256 |
+| Scope | `openid` |
+
+Si le Client ID est une variable (`{{client_id}}`), c'est sa **valeur courante** qui est utilisée. Pour vérifier le contenu d'un token sans l'envoyer sur un site externe : `cut -d. -f2 <<< "$TOKEN" | base64 -d` (il peut manquer un `=` de remplissage).
+
+### API d'administration de Keycloak
+Keycloak expose une API REST d'administration ([documentation](https://www.keycloak.org/docs-api/latest/rest-api/index.html)) : créer, lire, modifier des utilisateurs, leur assigner des rôles, etc. Il faut un token d'un compte qui a les **droits correspondants** (rôles `manage-users`, `view-users`… du client `realm-management`).
+
+1. Obtenir un token d'administration :
+   ```http
+   POST http://localhost:8088/realms/ecom-app/protocol/openid-connect/token
+   Content-Type: application/x-www-form-urlencoded
+
+   grant_type=password&client_id=admin-cli&username=<compte technique>&password=<mot de passe>
+   ```
+   La réponse contient `access_token` et `expires_in` (en secondes).
+2. Créer un utilisateur avec ce token :
+   ```http
+   POST http://localhost:8088/admin/realms/ecom-app/users
+   Authorization: Bearer <access_token>
+   Content-Type: application/json
+
+   {
+     "username": "usernew",
+     "email": "usernew@email.com",
+     "enabled": true,
+     "firstName": "New First Name",
+     "lastName": "New Last Name",
+     "credentials": [{ "type": "password", "value": "<mot de passe>", "temporary": false }]
+   }
+   ```
+   Réponse **201** sans corps : l'id du nouvel utilisateur est à la fin du header `Location` (`.../users/<id>`). **409** si le username ou l'email existe déjà.
+3. Assigner un rôle. Keycloak distingue deux sortes de rôles, avec des endpoints différents :
+
+   | Rôle | Défini sur | Lire le rôle | L'assigner à un utilisateur |
+   |---|---|---|---|
+   | **realm role** | le realm entier | `GET /admin/realms/{realm}/roles/{nom}` | `POST /admin/realms/{realm}/users/{id}/role-mappings/realm` |
+   | **client role** | un client (ici `oauth2-pkce`) | `GET /admin/realms/{realm}/clients/{uuid-du-client}/roles/{nom}` | `POST /admin/realms/{realm}/users/{id}/role-mappings/clients/{uuid-du-client}` |
+
+   Le corps de l'assignation est une **liste** de représentations de rôle, telles que renvoyées par la lecture. `{uuid-du-client}` est l'identifiant interne du client (visible dans l'URL de la console), pas son nom (`clientId`).
+
+### Création d'un utilisateur dans l'application
+Quand on crée un utilisateur avec `POST /api/v1/users`, user-service le crée **aussi dans Keycloak** (`user/.../service/KeycloakAdminService`, avec `RestClient`) :
+
+1. token d'administration via `admin-cli` (gardé en cache jusqu'à son expiration, moins 10 s) ;
+2. création du compte Keycloak à partir de `username`, `password`, `email`, `firstName`, `lastName` ;
+3. assignation du rôle client `USER` de `oauth2-pkce` ;
+4. enregistrement dans MongoDB avec le `keycloakId`.
+
+Si Keycloak refuse l'étape 2, rien n'est enregistré. Si l'étape 3 ou 4 échoue, le compte Keycloak est supprimé, pour ne pas laisser de compte orphelin. `username` et `password` sont obligatoires à la création et ne sont jamais stockés dans MongoDB. Codes renvoyés : **409** username ou email déjà pris, **502** « Identity provider error » si Keycloak refuse l'appel (compte technique ou client mal configuré, détail dans les logs), **503** si Keycloak est injoignable.
+
+Configuration : propriétés `keycloak.admin.*` et `keycloak.app.client.uid` dans `config-server/.../config/user-service.yml`, alimentées par les variables `KEYCLOAK_*` du `user/.env` (voir [Variables d'environnement](#variables-denvironnement)).
+
+### Exporter et importer la configuration du realm
+*Realm settings* → menu *Action* (en haut à droite) → **Partial export** produit un fichier JSON du realm, avec en option les groupes, les rôles et les clients. Les **utilisateurs ne sont pas exportés**, et les secrets des clients sont remplacés par `**********` : à ressaisir après import.
+
+Pour réimporter : *Realm settings* → *Action* → **Partial import** sur un realm existant, ou création d'un realm à partir du fichier (*Create realm* → *Browse*). Keycloak peut aussi importer au démarrage les fichiers placés dans `/opt/keycloak/data/import` avec l'option `--import-realm`. Un export versionné dans le dépôt permettrait de recréer le realm après un `docker compose down -v`.
+
+### Dépannage
+
+| Symptôme | Cause probable |
+|---|---|
+| `Invalid parameter: redirect_uri` à la connexion | Le `client_id` envoyé n'est pas `oauth2-pkce` (souvent `admin-cli`), ou l'URL de retour n'est pas déclarée **exactement** dans les Valid redirect URIs du client. |
+| `invalid_client` sur le token endpoint | `client_id` mal orthographié (`admin_cli` au lieu de `admin-cli`), ou client en *Client authentication: On* alors qu'aucun secret n'est envoyé. |
+| 401 de l'API d'administration avec un token pourtant obtenu | Le token n'a pas de `sub` : ajouter le client scope `basic` (Default) au client `admin-cli`. |
+| 403 de l'API d'administration | Le compte technique n'a pas les rôles `manage-users`, `view-users`… du client `realm-management` (à vérifier dans le **bon realm** et sur le **bon utilisateur**). |
+| 404 sur `.../clients/{uuid}/roles/USER` | `KEYCLOAK_APP_CLIENT_UID` n'est pas l'UUID de `oauth2-pkce`, ou le client n'a pas de rôle `USER`. |
+| 401 ou 403 de la gateway | Token absent ou expiré (401), ou rôle client manquant (403) : décoder le token et vérifier `resource_access.oauth2-pkce.roles`. |
+
 ## Observabilité (`loki/`)
 
 | Outil | URL | Rôle |
@@ -590,9 +743,9 @@ cd <module> && ./mvnw test                     # unitaires + intégration (Docke
 10. **Tolérance aux pannes** : retry dans order (erreurs réseau seulement) et dans la gateway, circuit breaker et fallback 503 dans la gateway, rate limiting (Resilience4j sur `/message`, Redis dans la gateway).
 11. **Communication asynchrone** : order publie un `OrderCreatedEvent` sur RabbitMQ à chaque commande (`order.exchange` → `order.queue`), consommé par le nouveau service notification ; broker CloudAMQP et bases cloud configurés par des fichiers `.env`.
 12. **Kafka, Spring Cloud Function et Spring Cloud Stream** : l'événement de commande passe par Kafka (conteneur KRaft + kafka-ui) ; order publie avec `StreamBridge`, notification consomme avec un `Consumer<OrderCreatedEvent>` ; code RabbitMQ commenté.
+13. **Sécurité avec Keycloak** : la gateway valide les JWT et vérifie les rôles client de `oauth2-pkce` par route ; inscription publique ; user-service vérifie aussi le token et crée chaque utilisateur dans Keycloak via l'API d'administration (rôle `USER`, compensation en cas d'échec) ; order transmet le token à user-service.
 
 ## À venir / points ouverts
-- API gateway : authentification JWT (`JwtAuthFilter` présent mais désactivé, validation du token à écrire).
-- Sécurité : les endpoints API et actuator (dont `shutdown`) sont en `permitAll`.
+- Sécurité : product et order restent en `permitAll` et joignables sans la gateway ; les endpoints actuator (dont `shutdown`) sont publics dans tous les services ; un compte inscrit reçoit `USER` et peut donc lister et modifier tous les utilisateurs ; pas d'export du realm versionné dans le dépôt.
 - Résilience des appels inter-services : timeouts, `ignoreExceptions` pour que les erreurs métier (404, 400) ne comptent pas comme des échecs du circuit breaker, étendre le circuit breaker aux autres appels distants (lecture du panier, commande), un breaker par service distant.
 - Le contrôle de stock à l'ajout au panier ne tient pas compte de la quantité déjà dans le panier.

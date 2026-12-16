@@ -15,4 +15,5 @@ public class UserResponse {
     private String phone;
     @Schema(description = "Empty object (all fields null) when the user has no address")
     private AddressDTO address;
+    private String keycloakId;
 }

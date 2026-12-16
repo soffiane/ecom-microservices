@@ -14,6 +14,10 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.HttpStatus;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.ResourceAccessException;
 
 import java.util.List;
 import java.util.Optional;
@@ -36,6 +40,9 @@ class UserServiceTest {
 
     @Mock
     private AddressMapper addressMapper;
+
+    @Mock
+    private KeycloakAdminService keycloakAdminService;
 
     @InjectMocks
     private UserServiceImpl userService;
@@ -100,6 +107,7 @@ class UserServiceTest {
     @Test
     void addUser_shouldReturnUserResponse() {
         //given
+        when(keycloakAdminService.createNewUser(userRequest)).thenReturn("kc-user-id");
         when(userRequestMapper.mapToUserRequest(userRequest)).thenReturn(user);
         when(userRepository.save(user)).thenReturn(user);
         when(userResponseMapper.mapToUserResponse(user)).thenReturn(userResponse);
@@ -115,6 +123,80 @@ class UserServiceTest {
         verify(userRequestMapper).mapToUserRequest(userRequest);
         verify(userRepository).save(user);
         verify(userResponseMapper).mapToUserResponse(user);
+    }
+
+    @Test
+    void addUser_shouldStoreKeycloakIdAndAssignUserRoleWhenKeycloakCreatesUser() {
+        //given
+        when(keycloakAdminService.createNewUser(userRequest)).thenReturn("kc-user-id");
+        when(userRequestMapper.mapToUserRequest(userRequest)).thenReturn(user);
+        when(userRepository.save(user)).thenReturn(user);
+        when(userResponseMapper.mapToUserResponse(user)).thenReturn(userResponse);
+
+        //when
+        userService.addUser(userRequest);
+
+        //then
+        assertEquals("kc-user-id", user.getKeycloakId());
+        verify(keycloakAdminService).assignClientRoleToUser("USER", "kc-user-id");
+        verify(userRepository).save(user);
+    }
+
+    @Test
+    void addUser_shouldNotSaveUserWhenKeycloakCreationFails() {
+        //given
+        when(keycloakAdminService.createNewUser(userRequest))
+                .thenThrow(HttpClientErrorException.create(HttpStatus.CONFLICT, "Conflict", null, null, null));
+
+        //when / then
+        assertThrows(HttpClientErrorException.Conflict.class, () -> userService.addUser(userRequest));
+        verify(keycloakAdminService, never()).assignClientRoleToUser(any(), any());
+        verify(keycloakAdminService, never()).deleteUser(any());
+        verifyNoInteractions(userRepository);
+    }
+
+    @Test
+    void addUser_shouldNotSaveUserWhenRoleAssignmentFails() {
+        //given
+        when(keycloakAdminService.createNewUser(userRequest)).thenReturn("kc-user-id");
+        when(userRequestMapper.mapToUserRequest(userRequest)).thenReturn(user);
+        doThrow(HttpClientErrorException.create(HttpStatus.NOT_FOUND, "Not Found", null, null, null))
+                .when(keycloakAdminService).assignClientRoleToUser("USER", "kc-user-id");
+
+        //when / then
+        assertThrows(HttpClientErrorException.NotFound.class, () -> userService.addUser(userRequest));
+        verifyNoInteractions(userRepository);
+        verify(keycloakAdminService).deleteUser("kc-user-id");
+    }
+
+    @Test
+    void addUser_shouldDeleteKeycloakUserWhenSaveFails() {
+        //given
+        when(keycloakAdminService.createNewUser(userRequest)).thenReturn("kc-user-id");
+        when(userRequestMapper.mapToUserRequest(userRequest)).thenReturn(user);
+        when(userRepository.save(user)).thenThrow(new DuplicateKeyException("E11000 duplicate key error"));
+
+        //when / then
+        assertThrows(DuplicateKeyException.class, () -> userService.addUser(userRequest));
+        verify(keycloakAdminService).deleteUser("kc-user-id");
+    }
+
+    @Test
+    void addUser_shouldRethrowOriginalErrorWhenKeycloakCleanupFails() {
+        //given
+        when(keycloakAdminService.createNewUser(userRequest)).thenReturn("kc-user-id");
+        when(userRequestMapper.mapToUserRequest(userRequest)).thenReturn(user);
+        DuplicateKeyException saveError = new DuplicateKeyException("E11000 duplicate key error");
+        when(userRepository.save(user)).thenThrow(saveError);
+        ResourceAccessException deleteError = new ResourceAccessException("Connection refused");
+        doThrow(deleteError).when(keycloakAdminService).deleteUser("kc-user-id");
+
+        //when
+        DuplicateKeyException thrown = assertThrows(DuplicateKeyException.class, () -> userService.addUser(userRequest));
+
+        //then
+        assertSame(saveError, thrown);
+        assertArrayEquals(new Throwable[]{deleteError}, thrown.getSuppressed());
     }
 
     @Test

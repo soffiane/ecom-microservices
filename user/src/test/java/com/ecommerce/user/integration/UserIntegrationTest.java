@@ -3,16 +3,20 @@ package com.ecommerce.user.integration;
 import com.ecommerce.user.model.User;
 import com.ecommerce.user.model.UserRole;
 import com.ecommerce.user.repository.UserRepository;
+import com.ecommerce.user.service.KeycloakAdminService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.web.client.HttpClientErrorException;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mongodb.MongoDBContainer;
@@ -21,6 +25,8 @@ import tools.jackson.databind.ObjectMapper;
 
 import static org.hamcrest.Matchers.hasSize;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -34,6 +40,10 @@ class UserIntegrationTest {
     @ServiceConnection
     static MongoDBContainer mongoDBContainer = new MongoDBContainer(DockerImageName.parse("mongo:latest"));
 
+
+    // pas de Keycloak pendant les tests
+    @MockitoBean
+    private KeycloakAdminService keycloakAdminService;
 
     @Autowired
     private MockMvc mockMvc;
@@ -55,6 +65,8 @@ class UserIntegrationTest {
         //given
         String userJson = """
                 {
+                    "username": "john",
+                    "password": "john-pwd",
                     "firstName": "John",
                     "lastName": "Doe",
                     "email": "john.doe@example.com",
@@ -77,6 +89,29 @@ class UserIntegrationTest {
         User savedUser = userRepository.findAll().getFirst();
         assertEquals("John", savedUser.getFirstName());
         assertEquals("Doe", savedUser.getLastName());
+    }
+
+    @Test
+    @WithMockUser
+    void shouldReturnBadRequestWhenRoleIsUnknown() throws Exception {
+        //given
+        String userJson = """
+                {
+                    "firstName": "John",
+                    "lastName": "Doe",
+                    "email": "john.doe@example.com",
+                    "phone": "1234567890",
+                    "role": "MANAGER"
+                }
+                """;
+
+        //when & then
+        mockMvc.perform(post("/api/v1/users")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(userJson))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().string("Malformed request body"));
+        assertEquals(0, userRepository.count());
     }
 
     @Test
@@ -212,6 +247,8 @@ class UserIntegrationTest {
 
         String duplicateJson = """
                 {
+                    "username": "johnny",
+                    "password": "johnny-pwd",
                     "firstName": "Johnny",
                     "lastName": "Other",
                     "email": "john.doe@example.com",
@@ -228,6 +265,33 @@ class UserIntegrationTest {
                 .andExpect(content().string("Email already exists"));
 
         assertEquals(1, userRepository.count());
+    }
+
+    @Test
+    @WithMockUser
+    void shouldReturnBadGatewayAndSaveNothingWhenKeycloakRejectsUserCreation() throws Exception {
+        //given
+        when(keycloakAdminService.createNewUser(any()))
+                .thenThrow(HttpClientErrorException.create(HttpStatus.FORBIDDEN, "Forbidden", null, null, null));
+        String userJson = """
+                {
+                    "username": "john",
+                    "password": "john-pwd",
+                    "firstName": "John",
+                    "lastName": "Doe",
+                    "email": "john.doe@example.com",
+                    "phone": "1234567890"
+                }
+                """;
+
+        //when & then
+        mockMvc.perform(post("/api/v1/users")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(userJson))
+                .andExpect(status().isBadGateway())
+                .andExpect(content().string("Identity provider error"));
+
+        assertEquals(0, userRepository.count());
     }
 
     @Test
@@ -278,5 +342,36 @@ class UserIntegrationTest {
         //when / then - the error controller answers (500), instead of Spring Security (403)
         mockMvc.perform(get("/error"))
                 .andExpect(status().isInternalServerError());
+    }
+
+    @Test
+    void api_shouldRequireTokenWhenCalledWithoutGateway() throws Exception {
+        //given - no authenticated user (direct call on user-service, no JWT)
+
+        //when / then
+        mockMvc.perform(get("/api/v1/users"))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void signUp_shouldBePublic() throws Exception {
+        //given - no authenticated user
+        String userJson = """
+                {
+                    "username": "jane",
+                    "password": "jane-pwd",
+                    "firstName": "Jane",
+                    "lastName": "Doe",
+                    "email": "jane.doe@example.com",
+                    "phone": "1234567890"
+                }
+                """;
+
+        //when / then
+        mockMvc.perform(post("/api/v1/users")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(userJson))
+                .andExpect(status().isCreated());
+        assertEquals(1, userRepository.count());
     }
 }
