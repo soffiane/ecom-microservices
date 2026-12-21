@@ -1,0 +1,37 @@
+#spring:
+#  mongodb:
+#    uri: ${MONGODB_URI:mongodb://localhost:27017/user}
+#  data:
+#    mongodb:
+#      auto-index-creation: false
+  #    username: root
+#    password: example
+#    database: user
+#    host: localhost
+#    port: 27017
+#    authentication-database: admin
+  #  datasource:
+#    url: jdbc:postgresql://localhost:5432/user
+#    driverClassName: org.postgresql.Driver
+#    username: postgres
+#    password: postgres
+#  jpa:
+#    database: postgresql
+#    hibernate:
+#      ddl-auto: update
+#    database-platform: org.hibernate.dialect.PostgreSQLDialect
+#    show-sql: true
+spring:
+  application:
+    name: user-service
+  config:
+    import: optional:configserver:http://config-server:8888
+
+---
+# secrets locaux (.env du module, gitignoré) ; jamais en profil test : les tests ne doivent pas toucher le cloud
+spring:
+  config:
+    activate:
+      on-profile: "!test"
+    # .env si lancé depuis le module, user/.env si lancé depuis la racine (logs dans logs/, lu par Alloy)
+    import: optional:file:.env[.properties],optional:file:user/.env[.properties]

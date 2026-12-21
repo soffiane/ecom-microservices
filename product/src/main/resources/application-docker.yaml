@@ -1,0 +1,36 @@
+#spring:
+#  datasource:
+#    url: ${POSTGRES_URL}
+#    driverClassName: org.postgresql.Driver
+#    username: ${POSTGRES_USERNAME}
+#    password: ${POSTGRES_PASSWORD}
+#  jpa:
+#    database: postgresql
+#    hibernate:
+#      ddl-auto: update
+#    database-platform: org.hibernate.dialect.PostgreSQLDialect
+#    show-sql: true
+#  application:
+#    name: product-service
+#
+#server:
+#  port: 8081
+
+spring:
+  application:
+    name: product-service
+
+  #  profiles:
+  #    active: dev
+
+  config:
+    import: optional:configserver:http://config-server:8888
+
+---
+# secrets locaux (.env du module, gitignoré) ; jamais en profil test : les tests ne doivent pas toucher le cloud
+spring:
+  config:
+    activate:
+      on-profile: "!test"
+    # .env si lancé depuis le module, product/.env si lancé depuis la racine (logs dans logs/, lu par Alloy)
+    import: optional:file:.env[.properties],optional:file:product/.env[.properties]

@@ -1,0 +1,36 @@
+#spring:
+#  datasource:
+#    url: jdbc:postgresql://localhost:5432/order
+#    driverClassName: org.postgresql.Driver
+#    username: postgres
+#    password: postgres
+#  jpa:
+#    database: postgresql
+#    hibernate:
+#      ddl-auto: update
+#    database-platform: org.hibernate.dialect.PostgreSQLDialect
+#    show-sql: true
+#  application:
+#    name: order-service
+#
+#server:
+#  port: 8083
+
+spring:
+  application:
+    name: order-service
+
+#  profiles:
+#    active: dev
+
+  config:
+    import: optional:configserver:http://config-server:8888
+
+---
+# secrets locaux (.env du module, gitignoré) ; jamais en profil test : les tests ne doivent pas toucher le cloud
+spring:
+  config:
+    activate:
+      on-profile: "!test"
+    # .env si lancé depuis le module, order/.env si lancé depuis la racine (logs dans logs/, lu par Alloy)
+    import: optional:file:.env[.properties],optional:file:order/.env[.properties]

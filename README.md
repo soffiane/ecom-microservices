@@ -548,7 +548,85 @@ Spring Cloud Stream relie ces fonctions à un broker :
 
 ## Sécurité avec Keycloak
 
-### Principe
+### Pourquoi un IAM ?
+- **Authentification** : *qui je suis* (prouver son identité : login, mot de passe, MFA…).
+- **Autorisation** : *ce que j'ai le droit de faire* (rôles, permissions).
+
+Coder soi-même la gestion des comptes dans chaque application pose plusieurs problèmes :
+- **travail répété** pour chaque application du périmètre ;
+- **risques de sécurité** : hachage des mots de passe, limitation des tentatives de connexion, réinitialisation du mot de passe… chaque oubli est une faille ;
+- **intégration** : chaque application a sa propre base de comptes, pas de connexion unique.
+
+On délègue donc ce travail à un **IAM** (*Identity and Access Management*), qui gère login/logout, réinitialisation du mot de passe, rôles, et la connexion via Google, GitHub, Facebook… Exemples : **Keycloak** (open source, utilisé ici), **Auth0** et **Okta** (services commerciaux, Auth0 appartient à Okta).
+
+### Keycloak : fonctionnalités et concepts
+Fonctionnalités principales :
+- **SSO** (*Single Sign-On*) : on se connecte une fois à Keycloak, et non à chaque application, puis on accède à toutes les applications de son périmètre ;
+- **identity brokering / social login** : connexion via des fournisseurs d'identité externes (Google, GitHub…) en **OpenID Connect** ou **SAML 2.0** ;
+- **user federation** : utiliser les comptes d'un annuaire existant **LDAP** ou **Active Directory**.
+
+| Concept | Rôle |
+|---|---|
+| **server** | le serveur Keycloak : écrans de connexion, console d'administration, endpoints et API utilisés par les applications |
+| **realm** | espace isolé (comme un *workspace*) : utilisateurs, clients et rôles d'un realm sont séparés des autres. Le realm `master` sert à administrer Keycloak, ce projet utilise `ecom-app` |
+| **user** | un compte (client final, employé, administrateur…) |
+| **client** | une application qui s'appuie sur Keycloak : API, application web, application mobile, script… |
+| **role** | une permission (`admin`, `user`, `read`, `write`…), définie au niveau du realm (*realm role*) ou d'un client (*client role*) |
+| **identity provider** | fournisseur d'identité externe (Google, GitHub…) |
+| **protocole** | le langage entre Keycloak et les applications : **OIDC** ou **SAML** |
+
+| | OIDC (OpenID Connect) | SAML 2.0 (*Security Assertion Markup Language*) |
+|---|---|---|
+| Base | couche d'identité au-dessus d'**OAuth 2.0** | **XML** |
+| Jetons | **JWT** (access token, ID token) | assertions XML signées |
+| Usage | applications modernes et mobiles : React, Angular, Node.js, Spring Boot… | applications d'entreprise ou historiques (Java EE, Salesforce…) |
+
+Keycloak supporte les deux. Pour une application moderne ou mobile, on choisit **OIDC** (c'est le cas ici).
+
+### OAuth 2.0 en bref
+Avant OAuth, pour qu'une application tierce accède à vos données, il fallait lui donner votre mot de passe. **OAuth 2.0** (*Open Authorization*) est un protocole standard qui permet à une application d'accéder à des **ressources** au nom d'un utilisateur **sans connaître son mot de passe** : l'utilisateur consent, et l'application reçoit un **access token** limité dans le temps et dans ses droits. OAuth 2.0 gère l'autorisation ; **OIDC** y ajoute l'authentification (qui est l'utilisateur, via l'*ID token*). Le « Se connecter avec Google » repose sur OIDC.
+
+| Rôle OAuth 2.0 | Définition |
+|---|---|
+| **Resource Owner** | l'utilisateur, propriétaire des données |
+| **Client** | l'application (souvent tierce) qui veut accéder aux ressources au nom de l'utilisateur |
+| **Authorization Server** | authentifie l'utilisateur, recueille son consentement et délivre les tokens (ici Keycloak) |
+| **Resource Server** | l'API qui détient les données et vérifie le token (ici la gateway et user-service) |
+
+Exemple : je veux que l'application *PrintMyPhotos* imprime mes photos stockées chez Google, sans lui donner mon mot de passe.
+- Resource Owner : moi ;
+- Client : *PrintMyPhotos* ;
+- Authorization Server : le service de comptes Google, qui me demande de me connecter et de consentir ;
+- Resource Server : l'API Google Photos, qui renvoie les photos à *PrintMyPhotos* sur présentation du token.
+
+### Flux OAuth 2.0 (grant types)
+**Authorization Code** : flux standard quand un **utilisateur** se connecte. Le client redirige l'utilisateur vers la page de connexion de Keycloak ; après connexion, Keycloak renvoie un **code d'autorisation** sur l'URL de redirection du client, qui l'échange contre les tokens sur le *token endpoint*.
+
+Les URL utiles d'un realm (issuer, `authorization_endpoint`, `token_endpoint`, `jwks_uri`…) sont dans son document de découverte : *Realm settings* → lien **OpenID Endpoint Configuration** en bas de page, soit `http://localhost:8088/realms/ecom-app/.well-known/openid-configuration`. L'`issuer` est la valeur à mettre dans `spring.security.oauth2.resourceserver.jwt.issuer-uri`.
+
+**PKCE** (*Proof Key for Code Exchange*) protège l'Authorization Code. Sans lui, une application malveillante qui intercepte l'URL de redirection peut voler le code et l'échanger contre un token à la place de l'utilisateur. PKCE remplace un secret fixe (impossible à cacher dans un frontend ou une application mobile) par un secret à usage unique :
+1. avant d'ouvrir la page de connexion, le client génère une chaîne aléatoire, le `code_verifier`, et en calcule le hash, le `code_challenge` (SHA-256) ;
+2. il n'envoie que le `code_challenge` avec la demande de connexion ;
+3. lors de l'échange du code, il envoie le `code_verifier` d'origine ; Keycloak le hache et vérifie qu'il correspond au `code_challenge` reçu au début.
+
+Un code intercepté est donc inutile sans le `code_verifier`, resté dans la mémoire de l'application légitime. C'est le flux du client `oauth2-pkce` (Postman, frontend). Pour un frontend React + Vite, la bibliothèque [`react-oauth2-code-pkce`](https://www.npmjs.com/package/react-oauth2-code-pkce) gère ce flux : `npm install react-oauth2-code-pkce`.
+
+**Client Credentials** : communication **machine à machine**, sans utilisateur (un service qui en appelle un autre, un batch, un cron…). Le client s'authentifie avec son propre `client_id` et son `client_secret`. Dans Keycloak : client avec *Client authentication* **On** (client confidentiel, qui a un secret), capacité **Service accounts roles** cochée et *Standard flow* décoché. Obtenir un token :
+
+```http
+POST http://localhost:8088/realms/{realm}/protocol/openid-connect/token
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=client_credentials&client_id=<client>&client_secret=<secret>&scope=openid email profile
+```
+
+La réponse contient l'`access_token`, à envoyer ensuite dans `Authorization: Bearer <token>`. Plutôt que de copier le token à la main, Postman peut le gérer (onglet *Authorization*, type OAuth 2.0, grant type *Client Credentials*, *Access Token URL* = le token endpoint) et le renouveler depuis son interface.
+
+**Une application à la fois resource server et client** : un service appelé de l'extérieur avec un token (il le **valide** : rôle de resource server) peut lui-même appeler un autre service protégé (il **obtient** un token, par exemple en Client Credentials, ou transmet celui reçu : rôle de client). Un client OAuth2 « pur » (un batch, par exemple) ne fait qu'appeler des API : il n'expose pas d'endpoint protégé par token. Dans ce projet, order-service appelle user-service en **transmettant** le token reçu, et user-service est client de l'API d'administration de Keycloak (voir plus bas).
+
+**Refresh token** : les access tokens ont une durée de vie courte (quelques minutes). Le refresh token, plus long, permet d'obtenir un nouvel access token sur le token endpoint (`grant_type=refresh_token`) sans que l'utilisateur se reconnecte.
+
+### Principe dans ce projet
 [Keycloak](https://www.keycloak.org/) est le serveur d'identité : il gère les comptes, la connexion et délivre les **tokens JWT**. Les services ne voient jamais de mot de passe ; ils vérifient seulement la signature et le contenu du token.
 
 En général, on branche Keycloak sur la **gateway**, qui fait toutes les vérifications en amont : token valide, puis rôle requis par la route. Les services derrière restent simples. Ici :

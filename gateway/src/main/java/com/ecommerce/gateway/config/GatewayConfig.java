@@ -1,5 +1,6 @@
 package com.ecommerce.gateway.config;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
 import org.springframework.cloud.gateway.filter.ratelimit.RedisRateLimiter;
 import org.springframework.cloud.gateway.route.RouteLocator;
@@ -32,7 +33,9 @@ public class GatewayConfig {
     }
 
     @Bean
-    public RouteLocator customRouteLocator(RouteLocatorBuilder builder) {
+    public RouteLocator customRouteLocator(RouteLocatorBuilder builder,
+                                           // localhost en local, http://eureka:8761 en Docker (gateway-docker.yml)
+                                           @Value("${eureka.dashboard.url:http://localhost:8761}") String eurekaUrl) {
         return builder.routes()
                 // Chemins publics courts /xxx/** réécrits en /api/v1/xxx/** : le prédicat porte sur le chemin court,
                 // sinon /api/v1/xxx/12 est réécrit en double (regex non ancrée) en /api/v1/api/v1/xxx/12.
@@ -67,9 +70,9 @@ public class GatewayConfig {
                         .filters(p -> p
                                 .circuitBreaker(c -> c.setName(GATEWAY_BREAKER).setFallbackUri("forward:/eureka/fallback"))
                                 .setPath("/"))
-                        .uri("http://localhost:8761"))
+                        .uri(eurekaUrl))
                 .route("eureka-server-static", r -> r.path("/eureka/**")
-                        .uri("http://localhost:8761"))
+                        .uri(eurekaUrl))
                 .build();
     }
 }

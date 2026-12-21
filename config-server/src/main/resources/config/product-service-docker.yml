@@ -1,0 +1,54 @@
+spring:
+  rabbitmq:
+    host: ${RABBITMQ_HOST:postgres}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USERNAME:guest}
+    password: ${RABBITMQ_PASSWORD:guest}
+    virtual-host: ${RABBITMQ_VIRTUAL_HOST:/}
+  datasource:
+    url: ${POSTGRES_URL}
+    driverClassName: org.postgresql.Driver
+    username: ${POSTGRES_USERNAME}
+    password: ${POSTGRES_PASSWORD}
+  jpa:
+    database: postgresql
+    hibernate:
+      ddl-auto: update
+    database-platform: org.hibernate.dialect.PostgreSQLDialect
+    show-sql: true
+server:
+  port: 8081
+
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://eureka:8761/eureka/
+    registerWithEureka: true
+    fetchRegistry: true
+
+management:
+  tracing:
+    sampling:
+      probability: 1.0
+  endpoint:
+    shutdown:
+      access: unrestricted
+  endpoints:
+    web:
+      exposure:
+        include: "*"
+
+logging:
+  level:
+    root: info
+    com.ecommerce.product: trace
+  file:
+    name: logs/product-service.log
+    pattern: "%d{yyyy-MM-dd HH:mm:ss} %-5level %logger{36} - %msg%n"
+  logback:
+    rollingpolicy:
+      # %i obligatoire : rotation par taille + date (SizeAndTimeBasedRollingPolicy)
+      file-name-pattern: logs/product-service-%d{yyyy-MM-dd}.%i.log.gz
+      max-file-size: 10MB
+      max-history: 30

@@ -202,6 +202,18 @@ class GatewayConfigTest {
     }
 
     @Test
+    void eurekaRoutes_shouldTargetConfiguredEurekaUrlWithLocalhostByDefault() {
+        //when
+        List<String> uris = routeLocator.getRoutes()
+                .filter(r -> r.getId().startsWith("eureka-"))
+                .map(r -> r.getUri().toString())
+                .collectList().block();
+
+        //then - eureka.dashboard.url not set in this test: local default (http://eureka:8761 in gateway-docker.yml)
+        assertEquals(List.of("http://localhost:8761", "http://localhost:8761"), uris);
+    }
+
+    @Test
     void keyResolver_shouldUseClientIpWithoutReverseDnsLookup() throws Exception {
         //given
         MockServerWebExchange exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/products")

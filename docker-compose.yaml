@@ -1,65 +1,65 @@
 services:
-#  mongo:
-#    image: mongo:latest
-#    container_name: user-mongo
-#    ports:
-#      - '27017:27017'
-#    environment:
-#      - MONGO_INITDB_ROOT_USERNAME=root
-#      - MONGO_INITDB_ROOT_PASSWORD=example
-#    volumes:
-#      - user-db:/data/db
-#    restart: unless-stopped
-#
-#  mongo-express:
-#     image: mongo-express:latest
-#     container_name: user-mongo-express
-#     ports:
-#       - '8081:8081'
-#     environment:
-#       - ME_CONFIG_MONGODB_SERVER=user-mongo
-#       - ME_CONFIG_MONGODB_ADMINUSERNAME=root
-#       - ME_CONFIG_MONGODB_ADMINPASSWORD=example
-#     restart: unless-stopped
-#     depends_on:
-#       - mongo
-#
-  postgres:
-    container_name: ms_pg_sql
-    image: postgres:16
-    #build permet de creer le conteneur en se basant sur un dockerfile
-    #build: .
-    environment:
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=postgres
-      - PGDATA=/var/lib/postgresql/data
-    volumes:
-      - postgres:/var/lib/postgresql/data
-#      - ./sql:/docker-entrypoint-initdb.d/
-    ports:
-      - "5432:5432"
-    networks:
-      - db
-    restart: unless-stopped
-    healthcheck:
-      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-#
-  pgadmin:
-    container_name: ms_pg_admin
-    image: dpage/pgadmin4
-    environment:
-      - PGADMIN_DEFAULT_EMAIL=admin@example.com
-      - PGADMIN_DEFAULT_PASSWORD=admin
-    ports:
-      - "5050:80"
-    networks:
-      - db
-    volumes:
-      - pgadmin:/var/lib/pgadmin
-    restart: unless-stopped
+  #  mongo:
+  #    image: mongo:latest
+  #    container_name: user-mongo
+  #    ports:
+  #      - '27017:27017'
+  #    environment:
+  #      - MONGO_INITDB_ROOT_USERNAME=root
+  #      - MONGO_INITDB_ROOT_PASSWORD=example
+  #    volumes:
+  #      - user-db:/data/db
+  #    restart: unless-stopped
+  #
+  #  mongo-express:
+  #     image: mongo-express:latest
+  #     container_name: user-mongo-express
+  #     ports:
+  #       - '8081:8081'
+  #     environment:
+  #       - ME_CONFIG_MONGODB_SERVER=user-mongo
+  #       - ME_CONFIG_MONGODB_ADMINUSERNAME=root
+  #       - ME_CONFIG_MONGODB_ADMINPASSWORD=example
+  #     restart: unless-stopped
+  #     depends_on:
+  #       - mongo
+  #
+  #  postgres:
+  #    container_name: ms_pg_sql
+  #    image: postgres:16
+  #    #build permet de creer le conteneur en se basant sur un dockerfile
+  #    #build: .
+  #    environment:
+  #      - POSTGRES_USER=postgres
+  #      - POSTGRES_PASSWORD=postgres
+  #      - PGDATA=/var/lib/postgresql/data
+  #    volumes:
+  #      - postgres:/var/lib/postgresql/data
+  ##      - ./sql:/docker-entrypoint-initdb.d/
+  #    ports:
+  #      - "5432:5432"
+  #    networks:
+  #      - db
+  #    restart: unless-stopped
+  #    healthcheck:
+  #      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+  #      interval: 5s
+  #      timeout: 5s
+  #      retries: 5
+  ##
+  #  pgadmin:
+  #    container_name: ms_pg_admin
+  #    image: dpage/pgadmin4
+  #    environment:
+  #      - PGADMIN_DEFAULT_EMAIL=admin@example.com
+  #      - PGADMIN_DEFAULT_PASSWORD=admin
+  #    ports:
+  #      - "5050:80"
+  #    networks:
+  #      - db
+  #    volumes:
+  #      - pgadmin:/var/lib/pgadmin
+  #    restart: unless-stopped
 
   redis:
     image: redis:latest
@@ -68,6 +68,9 @@ services:
       - "6379:6379"
     volumes:
       - redis_data:/data
+    # même réseau que la gateway (rate limiter)
+    networks:
+      - ms_network
 
   rabbitmq:
     image: rabbitmq:latest
@@ -83,12 +86,12 @@ services:
       - source: rabbitmq-plugins
         target: /etc/rabbitmq/enabled_plugins
     volumes:
-        - rabbitmq-lib:/var/lib/rabbitmq/
-        - rabbitmq-log:/var/log/rabbitmq
+      - rabbitmq-lib:/var/lib/rabbitmq/
+      - rabbitmq-log:/var/log/rabbitmq
     networks:
       - db
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      test: [ "CMD", "rabbitmq-diagnostics", "ping" ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -169,6 +172,168 @@ services:
       - keycloak_data:/opt/keycloak/data
     networks:
       - ms_network
+
+  config-server:
+    build: ./config-server
+    ports:
+      - "8888:8888"
+    environment:
+      - SPRING_PROFILES_ACTIVE=native,docker
+      - SPRING_CLOUD_CONFIG_SERVER_NATIVE_SEARCH_LOCATIONS=/config
+      - RABBITMQ_HOST=${RABBITMQ_HOST}
+      - RABBITMQ_PORT=${RABBITMQ_PORT}
+      - RABBITMQ_USERNAME=${RABBITMQ_USERNAME}
+      - RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD}
+      - RABBITMQ_VIRTUAL_HOST=${RABBITMQ_VIRTUAL_HOST}
+    volumes:
+      - ./config-server/src/main/resources/config:/config
+    healthcheck:
+      test: ["CMD", "wget","--spider" ,"http://localhost:8888/actuator/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ms_network
+
+  eureka:
+    build: ./eureka
+    ports:
+      - "8761:8761"
+    #les services dependent d'eureka pour communiquer donc on doit monitorer son etat
+    healthcheck:
+      test: [ "CMD", "wget","--spider" ,"http://localhost:8761/actuator/health" ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ms_network
+
+  gateway:
+    build: ./gateway
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+    ports:
+      - "8080:8080"
+    # import config-server "optional" : sans attendre qu'il soit healthy, la gateway démarre sans sa config (pas d'issuer-uri → échec)
+    depends_on:
+      eureka:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started
+      keycloak:
+        condition: service_started
+      config-server:
+        condition: service_healthy
+    networks:
+      - ms_network
+
+  notification:
+    build: ./notification
+    ports:
+      - "8086:8086"
+    depends_on:
+      - eureka
+      - rabbitmq
+      - keycloak
+      - config-server
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - RABBITMQ_HOST=${RABBITMQ_HOST}
+      - RABBITMQ_PORT=${RABBITMQ_PORT}
+      - RABBITMQ_USERNAME=${RABBITMQ_USERNAME}
+      - RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD}
+      - RABBITMQ_VIRTUAL_HOST=${RABBITMQ_VIRTUAL_HOST}
+    networks:
+      - ms_network
+
+  order:
+    build: ./order
+    ports:
+      - "8083:8083"
+    # import config-server "optional" : sans attendre qu'il soit healthy, le service démarre sans sa config
+    depends_on:
+      eureka:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started
+      keycloak:
+        condition: service_started
+      config-server:
+        condition: service_healthy
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - RABBITMQ_HOST=${RABBITMQ_HOST}
+      - RABBITMQ_PORT=${RABBITMQ_PORT}
+      - RABBITMQ_USERNAME=${RABBITMQ_USERNAME}
+      - RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD}
+      - RABBITMQ_VIRTUAL_HOST=${RABBITMQ_VIRTUAL_HOST}
+      # order-service-docker.yml lit DB_URL / DB_USERNAME / DB_PASSWORD (sans DB_URL : hôte "postgres", absent du compose)
+      - DB_URL=${POSTGRES_ORDER_URL}
+      - DB_USERNAME=${POSTGRES_USERNAME}
+      - DB_PASSWORD=${POSTGRES_PASSWORD}
+    networks:
+      - ms_network
+
+  product:
+    build: ./product
+    ports:
+      - "8081:8081"
+    # import config-server "optional" : sans attendre qu'il soit healthy, le service démarre sans sa config
+    depends_on:
+      eureka:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started
+      keycloak:
+        condition: service_started
+      config-server:
+        condition: service_healthy
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - RABBITMQ_HOST=${RABBITMQ_HOST}
+      - RABBITMQ_PORT=${RABBITMQ_PORT}
+      - RABBITMQ_USERNAME=${RABBITMQ_USERNAME}
+      - RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD}
+      - RABBITMQ_VIRTUAL_HOST=${RABBITMQ_VIRTUAL_HOST}
+      # product-service-docker.yml lit POSTGRES_URL
+      - POSTGRES_URL=${POSTGRES_PRODUCT_URL}
+      - POSTGRES_USERNAME=${POSTGRES_USERNAME}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+    networks:
+      - ms_network
+
+  user:
+    build: ./user
+    ports:
+      - "8082:8082"
+    # import config-server "optional" : sans attendre qu'il soit healthy, le service démarre sans sa config
+    depends_on:
+      eureka:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started
+      keycloak:
+        condition: service_started
+      config-server:
+        condition: service_healthy
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - MONGODB_URI=${MONGODB_URI}
+      # adresse interne au réseau Docker (http://keycloak:8080), pas localhost
+      - KEYCLOAK_URL=${KEYCLOAK_URL}
+      - KEYCLOAK_REALM=${KEYCLOAK_REALM}
+      - KEYCLOAK_ADMIN_CLIENT_ID=${KEYCLOAK_ADMIN_CLIENT_ID}
+      - KEYCLOAK_ADMIN_USERNAME=${KEYCLOAK_ADMIN_USERNAME}
+      - KEYCLOAK_ADMIN_PASSWORD=${KEYCLOAK_ADMIN_PASSWORD}
+      - KEYCLOAK_APP_CLIENT_UID=${KEYCLOAK_APP_CLIENT_UID}
+      - RABBITMQ_HOST=${RABBITMQ_HOST}
+      - RABBITMQ_PORT=${RABBITMQ_PORT}
+      - RABBITMQ_USERNAME=${RABBITMQ_USERNAME}
+      - RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD}
+      - RABBITMQ_VIRTUAL_HOST=${RABBITMQ_VIRTUAL_HOST}
+    networks:
+      - ms_network
+
 
 configs:
   rabbitmq-plugins:
