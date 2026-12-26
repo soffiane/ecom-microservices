@@ -65,6 +65,19 @@
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <imageName>eureka</imageName>
+                    <!-- l'image buildpacks n'a ni shell ni wget/curl : health-checker fournit /workspace/health-check pour le healthcheck compose -->
+                    <image>
+                        <buildpacks>
+                            <buildpack>paketobuildpacks/java</buildpack>
+                            <buildpack>paketobuildpacks/health-checker</buildpack>
+                        </buildpacks>
+                        <env>
+                            <BP_HEALTH_CHECKER_ENABLED>true</BP_HEALTH_CHECKER_ENABLED>
+                        </env>
+                    </image>
+                </configuration>
             </plugin>
         </plugins>
     </build>

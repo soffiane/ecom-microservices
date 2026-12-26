@@ -782,7 +782,7 @@ Pour réimporter : *Realm settings* → *Action* → **Partial import** sur un r
 
 - **Logs** : chaque service écrit `logs/<nom>-service.log` avec rotation par taille et par date (le motif d'archive doit contenir `%i`).
 ![Logging : SLF4J, Logback et sortie des logs](images/img.png)
-- **Grafana** : datasources Loki et Prometheus provisionnées depuis `loki/datasources/datasources.yml` (Prometheus a l'uid fixe `prometheus`). Les dashboards sont importés depuis l'interface et conservés dans le volume `grafana-data`. Pour un dashboard grafana.com (ex. 4701 « JVM (Micrometer) »), remplacer `${DS_PROMETHEUS}` par `prometheus` dans le JSON Model si l'import ne demande pas la datasource.
+- **Grafana** : datasources Loki, Prometheus et Zipkin provisionnées depuis `loki/datasources/datasources.yml` (uid fixes `prometheus` et `zipkin`). Les dashboards sont importés depuis l'interface et conservés dans le volume `grafana-data`. Pour un dashboard grafana.com (ex. 4701 « JVM (Micrometer) »), remplacer `${DS_PROMETHEUS}` par `prometheus` dans le JSON Model si l'import ne demande pas la datasource.
 - **Traces** : échantillonnage à 100 % dans les quatre applications, envoi vers Zipkin. La gateway doit elle aussi être à 100 % : sa décision d'échantillonnage est propagée aux services en aval (avec le défaut de 10 %, 9 requêtes sur 10 passées par la gateway ne seraient tracées nulle part). Dans Zipkin, filtrer par service ou par nom de span.
 - **Bruit exclu du tracing** (`config/ObservationConfig` dans chaque application) :
   - les requêtes `/actuator/**` (Prometheus les appelle toutes les 3 s) ;
@@ -827,3 +827,36 @@ cd <module> && ./mvnw test                     # unitaires + intégration (Docke
 - Sécurité : product et order restent en `permitAll` et joignables sans la gateway ; les endpoints actuator (dont `shutdown`) sont publics dans tous les services ; un compte inscrit reçoit `USER` et peut donc lister et modifier tous les utilisateurs ; pas d'export du realm versionné dans le dépôt.
 - Résilience des appels inter-services : timeouts, `ignoreExceptions` pour que les erreurs métier (404, 400) ne comptent pas comme des échecs du circuit breaker, étendre le circuit breaker aux autres appels distants (lecture du panier, commande), un breaker par service distant.
 - Le contrôle de stock à l'ajout au panier ne tient pas compte de la quantité déjà dans le panier.
+
+## Annexe : réduire le disque virtuel de Docker Desktop (Windows / WSL2)
+Docker Desktop stocke images, volumes et cache dans `%LOCALAPPDATA%\Docker\wsl\disk\docker_data.vhdx`. Ce fichier grossit mais ne rétrécit jamais seul : supprimer des images libère de l'espace *dans* le disque virtuel, pas sur le disque Windows. Il faut donc d'abord libérer l'espace dans Docker, puis compacter le fichier.
+
+### Étape 1 : libérer l'espace dans Docker
+`docker system df` montre ce qui est récupérable (colonne `RECLAIMABLE`).
+```powershell
+docker image prune -a          # images non utilisées par un conteneur (même arrêté) ; à retélécharger / reconstruire ensuite
+docker builder prune -a        # cache de build
+docker volume ls -q | Select-String '^pack-cache' | ForEach-Object { docker volume rm $_.Line }   # caches buildpacks de spring-boot:build-image
+```
+- `spring-boot:build-image` laisse deux volumes `pack-cache-*` par image (seul effet de leur suppression : le prochain build est plus lent). Un build interrompu peut aussi laisser un conteneur arrêté créé depuis une image `pack.local/builder/...`, avec des volumes `pack-app-*` / `pack-layers-*` : `docker ps -a`, puis `docker rm <conteneur>` avant de supprimer ces volumes.
+- **Ne pas utiliser `docker volume prune -a` ni `docker system prune -a --volumes`** : ils suppriment aussi les volumes nommés non utilisés à ce moment (`keycloak_data`, `kafka_data`, `grafana-data`, `loki-data`… dès que leur stack a été arrêtée par `down`), donc les realms Keycloak, les dashboards Grafana et les logs.
+
+### Étape 2 : compacter le fichier `.vhdx`
+1. Quitter Docker Desktop (icône → *Quit*), puis arrêter WSL :
+   ```powershell
+   wsl --shutdown
+   ```
+2. Dans un PowerShell **administrateur** :
+   ```powershell
+   diskpart
+   ```
+   puis, dans diskpart :
+   ```
+   select vdisk file="C:\Users\<utilisateur>\AppData\Local\Docker\wsl\disk\docker_data.vhdx"
+   attach vdisk readonly
+   compact vdisk
+   detach vdisk
+   exit
+   ```
+   Variante si le module Hyper-V est installé : `Optimize-VHD -Path "$env:LOCALAPPDATA\Docker\wsl\disk\docker_data.vhdx" -Mode Full`.
+3. Relancer Docker Desktop.

@@ -4,7 +4,7 @@ datasources:
   - name: Loki
     type: loki
     access: proxy
-    url: http://gateway:3100
+    url: http://loki-gateway:3100
     jsonData:
       # Loki est multi-tenant (auth_enabled non défini) : même tenant que loki.write dans alloy-local-config.yaml
       httpHeaderName1: "X-Scope-OrgID"
@@ -18,3 +18,10 @@ datasources:
     access: proxy
     url: http://prometheus:9090
     isDefault: true
+
+  - name: Zipkin
+    # uid fixe, comme Prometheus, pour les liens depuis les dashboards
+    uid: zipkin
+    type: zipkin
+    access: proxy
+    url: http://zipkin:9411

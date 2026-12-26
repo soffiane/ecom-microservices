@@ -63,6 +63,10 @@ eureka:
 
 management:
   tracing:
+    # Boot 4 : l'ancienne clé management.zipkin.tracing.endpoint n'est plus lue (défaut localhost:9411 = le conteneur lui-même)
+    export:
+      zipkin:
+        endpoint: ${ZIPKIN_URL:http://zipkin:9411/api/v2/spans}
     sampling:
       probability: 1.0
   endpoint:
