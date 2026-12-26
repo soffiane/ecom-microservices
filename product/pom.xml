@@ -189,6 +189,25 @@
                     </execution>
                 </executions>
             </plugin>
+            <plugin>
+                <groupId>com.google.cloud.tools</groupId>
+                <artifactId>jib-maven-plugin</artifactId>
+                <!-- >= 3.4.0 : 3.3.x embarque un ASM qui ne lit pas les classes Java 21 (major version 65) -->
+                <version>3.5.4</version>
+                <configuration>
+                    <from>
+                        <image>eclipse-temurin:21-jre-noble</image>
+                    </from>
+                    <to>
+                        <!-- dockerhubusername/imagename-->
+                        <image>soffiane/product</image>
+                        <!--                        <auth>-->
+                        <!--                            <username>${env.REGISTRY_USERNAME}</username>-->
+                        <!--                            <password>${env.REGISTRY_PASSWORD}</password>-->
+                        <!--                        </auth>-->
+                    </to>
+                </configuration>
+            </plugin>
         </plugins>
     </build>
 

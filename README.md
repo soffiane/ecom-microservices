@@ -792,6 +792,204 @@ Pour réimporter : *Realm settings* → *Action* → **Partial import** sur un r
   ![Exemple de trace : un trace ID, un span par service](images/img_3.png)
 - Les appels order → product/user sont dans la même trace que la requête d'origine : le builder `RestClient` load-balancé (`order/config/ObservatoryConfiguration`) reçoit l'`ObservationRegistry`, chaque appel devient un span client enfant et les en-têtes de trace sont propagés. Exemple pour `POST /api/v1/orders` : span serveur order → span client `GET /api/v1/users/{id}` → span serveur user-service.
 
+## Dockerisation des services
+
+Trois façons de construire l'image Docker d'un service Spring Boot ont été utilisées dans ce projet, dans cet ordre :
+1. un **Dockerfile** écrit à la main ;
+2. les **Cloud Native Buildpacks** (`spring-boot:build-image`) ;
+3. **Jib** (plugin Maven de Google) — **méthode active** : le `docker-compose.yaml` utilise les images `soffiane/<module>`.
+
+![Quelle approche choisir : Dockerfile, Buildpacks ou Jib](images/3%20approches%20dockerisation.png)
+![Comparaison Cloud Native Buildpacks, Dockerfile, source-to-image, Jib et ko](images/buildpacks%20vs%20docker%20vs%20jib.png)
+
+| Approche | Avantages | Inconvénients |
+|---|---|---|
+| Dockerfile | Contrôle total des couches et de l'image, fonctionne partout (CI/CD, Kubernetes) | Tout est à gérer : image de base, JDK, couches, utilisateur… ; il faut reconstruire le jar puis l'image à chaque changement |
+| Buildpacks | Pas de Dockerfile, choisit le bon JDK, suit les bonnes pratiques Spring Boot, cache des couches | Peu personnalisable, builds plus longs, image sans shell ni outils (wget/curl) |
+| Jib | Pas de Dockerfile ni de démon Docker, builds rapides et reproductibles, push direct vers un registry, adapté au CI/CD | Configuration dans le pom, JVM uniquement (Java, Kotlin), peu adapté si l'on veut des couches sur mesure |
+
+### Notion de couche (layer)
+Une image Docker est un empilement de **couches en lecture seule**. Chaque instruction du Dockerfile ajoute une étape ; celles qui touchent au système de fichiers (`COPY`, `ADD`, `RUN`) créent une couche qui ne contient que les différences avec la précédente.
+
+- **Cache de build** : si une instruction et ses fichiers n'ont pas changé, Docker réutilise la couche existante. Dès qu'une étape change, toutes les suivantes sont réexécutées : après une recompilation du jar, Docker repart du `COPY` du jar, `FROM` et les étapes précédentes restent en cache.
+- **Partage** : dix applications basées sur la même image de base ne stockent ses couches qu'une fois sur le disque.
+- **Transferts réduits** : `docker push` / `docker pull` n'envoient que les couches manquantes.
+
+Limite d'un Dockerfile simple : le jar contient le code (quelques Ko ou Mo) **et** toutes les dépendances (souvent des dizaines de Mo). Modifier une ligne de code recrée et renvoie toute la couche. Règle : ce qui change rarement en haut, ce qui change souvent en bas. Spring Boot (2.3+) sait découper le jar en couches (dépendances, loader, ressources, code) ; Buildpacks et Jib font ce découpage automatiquement.
+
+### Méthode 1 : Dockerfile
+Chaque module a son `Dockerfile` (exemple `config-server/Dockerfile`) :
+```dockerfile
+FROM eclipse-temurin:21-jdk-ubi9-minimal
+# utilisateur non root ; logs/ est le seul répertoire inscriptible
+RUN groupadd --system --gid 1001 app \
+    && useradd --system --uid 1001 --gid app --create-home app \
+    && mkdir -p /app/logs && chown app:app /app/logs
+WORKDIR /app
+COPY target/config-server-0.0.1-SNAPSHOT.jar config-server.jar
+USER app
+EXPOSE 8888
+ENTRYPOINT ["java", "-jar", "config-server.jar"]
+```
+Étapes, depuis la racine du projet :
+```bash
+cd config-server && ./mvnw clean package -DskipTests && cd ..   # 1. générer le jar
+docker build -t config-server ./config-server                    # 2. construire l'image (nom, dossier du Dockerfile)
+docker run --env-file config-server/.env -d --name config-server -p 8888:8888 config-server   # 3. lancer
+```
+À chaque changement de code : reconstruire le jar, puis l'image, puis relancer le conteneur. Pour ne pas le faire module par module, `deploy/docker/build-projects.sh` construit tous les jars puis lance `docker compose build`.
+
+Dans le `docker-compose.yaml`, le service pointe vers le dossier du Dockerfile avec `build:` (lignes aujourd'hui commentées, remplacées par `image:`) :
+```yaml
+  config-server:
+    build: ./config-server
+    ports:
+      - "8888:8888"
+    networks:
+      - ms_network
+```
+
+### Méthode 2 : Cloud Native Buildpacks
+Depuis Spring Boot 2.3, le plugin Maven génère une image **sans Dockerfile** : les buildpacks Paketo détectent une application Java, ajoutent le JDK adapté et découpent le jar en couches.
+
+![Avantages des buildpacks Spring Boot](images/spring%20boot%20buildpacks.png)
+
+```bash
+mvn spring-boot:build-image -DskipTests                                         # nom de l'image pris dans le pom (<imageName>)
+mvn spring-boot:build-image -Dspring-boot.build-image.imageName=<image-name>    # nom passé en ligne de commande
+docker run -d -p 8080:8080 <image-name>
+```
+Configuration dans le `spring-boot-maven-plugin` (chaque pom déclare au moins `<imageName>`) :
+```xml
+<configuration>
+    <imageName>config-server</imageName>
+    <!-- optionnel : builder, variables passées aux buildpacks, push vers un registry -->
+    <image>
+        <builder>paketobuildpacks/builder-noble-java-tiny</builder>
+        <env>
+            <BP_JVM_VERSION>21</BP_JVM_VERSION>
+        </env>
+        <publish>true</publish>
+    </image>
+    <docker>
+        <publishRegistry>
+            <username>${env.DOCKER_USERNAME}</username>
+            <password>${env.DOCKER_TOKEN}</password>
+        </publishRegistry>
+    </docker>
+</configuration>
+```
+Ne jamais écrire un mot de passe en clair dans le pom : passer par des variables d'environnement (comme ci-dessus) ou un jeton d'accès.
+
+Le script `deploy/docker/build-images-buildpacks.sh` construit les images des 7 modules. Le compose utilise alors l'image au lieu du Dockerfile : `build:` est commenté et remplacé par `image:` :
+```yaml
+  config-server:
+    #build: ./config-server
+    image: config-server
+```
+Particularité rencontrée : une image buildpacks **n'a ni shell ni wget/curl**, donc un healthcheck `wget` échoue (`exec: "wget": executable file not found`) et les services qui attendent `service_healthy` ne démarrent jamais. config-server et eureka ajoutent le buildpack `paketobuildpacks/health-checker` (`BP_HEALTH_CHECKER_ENABLED=true`) qui fournit `/workspace/health-check`, piloté par les variables `THC_PORT` / `THC_PATH` (configuration conservée en commentaire dans le compose).
+
+### Méthode 3 : Jib (méthode active)
+Outil de Google qui construit l'image directement depuis le build Maven/Gradle :
+- pas de Dockerfile ;
+- builds rapides et **reproductibles** (date de création fixe : `docker images` affiche « 57 years ago », c'est normal) ;
+- pas besoin de démon Docker pour construire et pousser ;
+- push direct vers un registry (Docker Hub, GCR, ECR…) ;
+- adapté aux CI (GitHub Actions, GitLab, Jenkins…) ;
+- JVM uniquement (Java, Kotlin).
+
+![Jib et Buildpacks comparés](images/jib%20vs%20buildpacks.png)
+
+Configuration (chaque pom) :
+```xml
+<plugin>
+    <groupId>com.google.cloud.tools</groupId>
+    <artifactId>jib-maven-plugin</artifactId>
+    <!-- >= 3.4.0 : 3.3.x embarque un ASM qui ne lit pas les classes Java 21 (major version 65) -->
+    <version>3.5.4</version>
+    <configuration>
+        <from>
+            <image>eclipse-temurin:21-jre-noble</image>
+        </from>
+        <to>
+            <!-- <identifiant-docker-hub>/<nom-image> -->
+            <image>soffiane/config-server</image>
+        </to>
+        <!-- options possibles :
+        <container>
+            <ports><port>8888</port></ports>
+            <environment><SPRING_PROFILES_ACTIVE>docker</SPRING_PROFILES_ACTIVE></environment>
+        </container>
+        image de base prise dans le Docker local : <from><image>docker://eclipse-temurin:21-jre</image></from>
+        -->
+    </configuration>
+</plugin>
+```
+Avec Jib 3.3.x, le build échoue sur `Unsupported class file major version 65` même avec une image de base Java 21 : c'est la bibliothèque ASM du plugin qui ne lit pas les classes Java 21. Il faut la version 3.4.0 ou plus.
+
+![Commandes Jib](images/commandes%20jib.png)
+
+| Commande | Effet | Quand l'utiliser |
+|---|---|---|
+| `./mvnw compile jib:dockerBuild` | Construit l'image et la charge dans le Docker local, sans push | Tester en local, `docker run` ou `docker compose` juste après |
+| `./mvnw clean compile jib:dockerBuild` | Idem après nettoyage de `target/` et compilation complète | Build propre |
+| `./mvnw compile jib:build` | Construit et **pousse** vers le registry, sans démon Docker | CI, publication sur Docker Hub |
+| `./mvnw compile jib:buildTar` | Produit `target/jib-image.tar` | Transfert ou stockage hors ligne, puis `docker load -i target/jib-image.tar` |
+| `-Dimage=<registry>/<image>:<tag>` | Remplace le nom d'image du pom | Nom ou registry ponctuel |
+
+`deploy/docker/build-images-jib.sh` construit les 7 images (`jib:dockerBuild` ; `JIB_GOAL=build deploy/docker/build-images-jib.sh` pour les pousser).
+
+**Push vers Docker Hub (`jib:build`)** : Jib lit les identifiants du gestionnaire de Docker Desktop. Une connexion Docker Desktop par le navigateur y laisse un jeton de courte durée que Jib ne sait pas renouveler : le build échoue en `401 Unauthorized … incorrect username or password`, même pour télécharger l'image de base publique. Se connecter avec un jeton d'accès personnel :
+1. sur hub.docker.com : *Account settings* → *Personal access tokens* → *Generate new token*, permission **Read & Write** ;
+2. `docker logout` puis `docker login -u <identifiant-docker-hub>` (l'identifiant, pas l'email) et coller le jeton comme mot de passe ;
+3. relancer `./mvnw -DskipTests compile jib:build`.
+
+L'image de base `eclipse-temurin:21-jre-noble` contient `wget` et `curl` : les healthchecks de config-server et eureka sont `wget -q --spider http://localhost:<port>/actuator/health`.
+
+### Configuration des services dans Docker
+- Chaque service tourne dans son conteneur et appelle les autres **par leur nom de service** (`config-server:8888`, `eureka:8761`, `keycloak:8080`, `kafka:29092`, `zipkin:9411`, `redis`), à condition d'être sur le même réseau Docker (`ms_network`). Dans un conteneur, `localhost` désigne le conteneur lui-même.
+- Une configuration propre à Docker remplace les références à `localhost` : fichiers `config-server/src/main/resources/config/<application>-docker.yml` (profil `docker`), montés dans le config-server — un changement ne demande qu'un redémarrage du service, pas de rebuild.
+- Le `.env` est placé à côté du `docker-compose.yaml` et ses variables sont injectées dans la section `environment` :
+  ```yaml
+    config-server:
+      image: soffiane/config-server
+      ports:
+        - "8888:8888"
+      environment:
+        - RABBITMQ_HOST=${RABBITMQ_HOST}
+        - RABBITMQ_PORT=${RABBITMQ_PORT}
+        - RABBITMQ_USERNAME=${RABBITMQ_USERNAME}
+        - RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD}
+        - RABBITMQ_VIRTUAL_HOST=${RABBITMQ_VIRTUAL_HOST}
+      networks:
+        - ms_network
+  ```
+- **Keycloak et `iss`** : les tokens sont obtenus depuis l'hôte, leur `iss` vaut donc `http://localhost:8088/realms/ecom-app`. La gateway (et user-service) gardent cette URL comme `issuer-uri` (sinon 401) et lisent les clés par le réseau Docker :
+  ```yaml
+    security:
+      oauth2:
+        resourceserver:
+          jwt:
+            # iss des tokens = URL vue par le client (Postman, navigateur), pas l'hôte Docker interne
+            issuer-uri: http://localhost:8088/realms/ecom-app
+            # clés publiques lues par le réseau Docker ; avec jwk-set-uri, pas d'appel de découverte sur issuer-uri
+            jwk-set-uri: http://keycloak:8080/realms/ecom-app/protocol/openid-connect/certs
+  ```
+- **Zipkin** : sous Spring Boot 4, la clé est `management.tracing.export.zipkin.endpoint` (`http://zipkin:9411/api/v2/spans`) ; l'ancienne `management.zipkin.tracing.endpoint` n'est plus lue et les traces partent vers `localhost:9411`. Le service `zipkin` doit être sur `ms_network` (services) et `loki` (Grafana).
+- **Loki / Alloy** : les fichiers de configuration sont lus dans `loki/`, et la gateway nginx de Loki s'appelle `loki-gateway` pour ne pas la confondre avec la gateway Spring.
+- Les ports de product, user, order et notification sont **commentés** dans le compose : ces services ne sont joignables que par la gateway (port 8080).
+
+### Commandes Docker utiles
+```bash
+docker compose up -d --build          # (re)construit les images avec build: puis lance
+docker compose up -d                  # lance avec les images existantes (Buildpacks / Jib)
+docker compose restart <service>      # redémarre (ex. après modification d'un *-docker.yml)
+docker ps -a                          # tous les conteneurs, arrêtés compris
+docker stop <conteneur> && docker rm <conteneur>
+docker rm -f $(docker ps -q)          # supprime de force tous les conteneurs en cours ($(...) : sortie passée en argument)
+```
+`docker system prune -a --volumes --force` supprime les conteneurs arrêtés, réseaux et images inutilisés, le cache de build (`-a` : toutes les images non utilisées par un conteneur) **et les volumes** (`--volumes` : bases PostgreSQL, Keycloak, Grafana…), sans confirmation (`--force`). À éviter sauf remise à zéro voulue ; voir l'annexe pour un nettoyage sans perte de données.
+
 ## Tests
 
 ```bash
@@ -822,9 +1020,10 @@ cd <module> && ./mvnw test                     # unitaires + intégration (Docke
 11. **Communication asynchrone** : order publie un `OrderCreatedEvent` sur RabbitMQ à chaque commande (`order.exchange` → `order.queue`), consommé par le nouveau service notification ; broker CloudAMQP et bases cloud configurés par des fichiers `.env`.
 12. **Kafka, Spring Cloud Function et Spring Cloud Stream** : l'événement de commande passe par Kafka (conteneur KRaft + kafka-ui) ; order publie avec `StreamBridge`, notification consomme avec un `Consumer<OrderCreatedEvent>` ; code RabbitMQ commenté.
 13. **Sécurité avec Keycloak** : la gateway valide les JWT et vérifie les rôles client de `oauth2-pkce` par route ; inscription publique ; user-service vérifie aussi le token et crée chaque utilisateur dans Keycloak via l'API d'administration (rôle `USER`, compensation en cas d'échec) ; order transmet le token à user-service.
+14. **Dockerisation** : images construites par Dockerfile, puis Cloud Native Buildpacks (health-checker pour les healthchecks), puis Jib (méthode active, images `soffiane/<module>`) ; configuration `*-docker.yml` par nom de service, correction de la clé Zipkin pour Boot 4, ports des services commentés (accès par la gateway).
 
 ## À venir / points ouverts
-- Sécurité : product et order restent en `permitAll` et joignables sans la gateway ; les endpoints actuator (dont `shutdown`) sont publics dans tous les services ; un compte inscrit reçoit `USER` et peut donc lister et modifier tous les utilisateurs ; pas d'export du realm versionné dans le dépôt.
+- Sécurité : product et order restent en `permitAll` : dans Docker leurs ports ne sont pas publiés (accès uniquement par la gateway), mais hors Docker (`spring-boot:run`) ils restent joignables directement sans token ; les endpoints actuator (dont `shutdown`) sont publics dans tous les services ; un compte inscrit reçoit `USER` et peut donc lister et modifier tous les utilisateurs ; pas d'export du realm versionné dans le dépôt.
 - Résilience des appels inter-services : timeouts, `ignoreExceptions` pour que les erreurs métier (404, 400) ne comptent pas comme des échecs du circuit breaker, étendre le circuit breaker aux autres appels distants (lecture du panier, commande), un breaker par service distant.
 - Le contrôle de stock à l'ajout au panier ne tient pas compte de la quantité déjà dans le panier.
 

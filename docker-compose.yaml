@@ -175,7 +175,7 @@ services:
 
   config-server:
     #build: ./config-server
-    image: config-server
+    image: soffiane/config-server
     container_name: config-server
     ports:
       - "8888:8888"
@@ -188,12 +188,14 @@ services:
       - RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD}
       - RABBITMQ_VIRTUAL_HOST=${RABBITMQ_VIRTUAL_HOST}
       # cible du health-checker (image buildpacks : pas de wget/curl)
-      - THC_PORT=8888
-      - THC_PATH=/actuator/health
+      #- THC_PORT=8888
+      #- THC_PATH=/actuator/health
     volumes:
       - ./config-server/src/main/resources/config:/config
+    # image Jib (eclipse-temurin:21-jre-noble) : wget disponible ; une image buildpacks n'en a pas (/workspace/health-check)
     healthcheck:
-      test: ["CMD", "/workspace/health-check"]
+      #test: ["CMD", "/workspace/health-check"]
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8888/actuator/health"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -202,17 +204,19 @@ services:
 
   eureka:
     #build: ./eureka
-    image: eureka
+    image: soffiane/eureka
     container_name: eureka
     ports:
       - "8761:8761"
     # cible du health-checker (image buildpacks : pas de wget/curl)
-    environment:
-      - THC_PORT=8761
-      - THC_PATH=/actuator/health
+    #environment:
+    #  - THC_PORT=8761
+    #  - THC_PATH=/actuator/health
     #les services dependent d'eureka pour communiquer donc on doit monitorer son etat
+    # image Jib : wget disponible (voir config-server)
     healthcheck:
-      test: [ "CMD", "/workspace/health-check" ]
+      #test: [ "CMD", "/workspace/health-check" ]
+      test: [ "CMD", "wget", "-q", "--spider", "http://localhost:8761/actuator/health" ]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -221,7 +225,7 @@ services:
 
   gateway:
     #build: ./gateway
-    image: gateway
+    image: soffiane/gateway
     container_name: gateway
     environment:
       - SPRING_PROFILES_ACTIVE=docker
@@ -243,10 +247,10 @@ services:
 
   notification:
     #build: ./notification
-    image: notification
+    image: soffiane/notification
     container_name: notification
-    ports:
-      - "8086:8086"
+#    ports:
+#      - "8086:8086"
     depends_on:
       - eureka
       - rabbitmq
@@ -264,10 +268,10 @@ services:
 
   order:
     #build: ./order
-    image: order
+    image: soffiane/order
     container_name: order
-    ports:
-      - "8083:8083"
+#    ports:
+#      - "8083:8083"
     # import config-server "optional" : sans attendre qu'il soit healthy, le service démarre sans sa config
     depends_on:
       eureka:
@@ -294,10 +298,10 @@ services:
 
   product:
     #build: ./product
-    image: product
+    image: soffiane/product
     container_name: product
-    ports:
-      - "8081:8081"
+#    ports:
+#      - "8081:8081"
     # import config-server "optional" : sans attendre qu'il soit healthy, le service démarre sans sa config
     depends_on:
       eureka:
@@ -324,10 +328,10 @@ services:
 
   user:
     #build: ./user
-    image: user
+    image: soffiane/user
     container_name: user
-    ports:
-      - "8082:8082"
+#    ports:
+#      - "8082:8082"
     # import config-server "optional" : sans attendre qu'il soit healthy, le service démarre sans sa config
     depends_on:
       eureka:
