@@ -13,11 +13,17 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
+import org.springframework.web.client.ResourceAccessException;
+
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.headerDoesNotExist;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
@@ -99,5 +105,19 @@ class ObservatoryConfigurationTest {
 
         //then
         server.verify();
+    }
+
+    @Test
+    void requestFactory_shouldFailWithResourceAccessExceptionWhenServerDoesNotAnswerInTime() throws IOException {
+        //given : connexion acceptée (file d'attente du socket) mais aucune réponse
+        try (ServerSocket silentServer = new ServerSocket(0)) {
+            RestClient restClient = RestClient.builder()
+                    .requestFactory(ObservatoryConfiguration.requestFactory(Duration.ofSeconds(1), Duration.ofMillis(200)))
+                    .build();
+            String uri = "http://localhost:" + silentServer.getLocalPort() + "/api/v1/products/1";
+
+            //when / then : exception réessayée par le @Retry de addToCart (retryExceptions)
+            assertThrows(ResourceAccessException.class, () -> restClient.get().uri(uri).retrieve().toBodilessEntity());
+        }
     }
 }

@@ -7,7 +7,8 @@ spring:
   jpa:
     database: postgresql
     hibernate:
-      ddl-auto: create-drop
+      # les tests appliquent la vraie migration Flyway, puis Hibernate la valide (comme en prod)
+      ddl-auto: validate
     database-platform: org.hibernate.dialect.PostgreSQLDialect
     show-sql: true
   application:

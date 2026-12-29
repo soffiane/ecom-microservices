@@ -242,6 +242,13 @@ services:
         condition: service_started
       config-server:
         condition: service_healthy
+    # readiness : prêt à recevoir du trafic (image Jib : wget disponible) ; probes activées dans <service>-docker.yml
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/actuator/health/readiness"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
     networks:
       - ms_network
 
@@ -293,6 +300,13 @@ services:
       - DB_URL=${POSTGRES_ORDER_URL}
       - DB_USERNAME=${POSTGRES_USERNAME}
       - DB_PASSWORD=${POSTGRES_PASSWORD}
+    # readiness : prêt à recevoir du trafic (image Jib : wget disponible) ; probes activées dans <service>-docker.yml
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8083/actuator/health/readiness"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
     networks:
       - ms_network
 
@@ -323,6 +337,13 @@ services:
       - POSTGRES_URL=${POSTGRES_PRODUCT_URL}
       - POSTGRES_USERNAME=${POSTGRES_USERNAME}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+    # readiness : prêt à recevoir du trafic (image Jib : wget disponible) ; probes activées dans <service>-docker.yml
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8081/actuator/health/readiness"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
     networks:
       - ms_network
 
@@ -357,6 +378,13 @@ services:
       - RABBITMQ_USERNAME=${RABBITMQ_USERNAME}
       - RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD}
       - RABBITMQ_VIRTUAL_HOST=${RABBITMQ_VIRTUAL_HOST}
+    # readiness : prêt à recevoir du trafic (image Jib : wget disponible) ; probes activées dans <service>-docker.yml
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8082/actuator/health/readiness"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
     networks:
       - ms_network
 

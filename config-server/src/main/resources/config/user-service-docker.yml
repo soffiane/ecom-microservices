@@ -37,12 +37,19 @@ management:
     sampling:
       probability: 1.0
   endpoint:
-    shutdown:
-      access: unrestricted
+    health:
+      # /actuator/health/liveness et /readiness (healthchecks compose, probes Kubernetes)
+      probes:
+        enabled: true
+    # shutdown désactivé : POST /actuator/shutdown arrêtait le service (actuator en permitAll)
+    #shutdown:
+    #  access: unrestricted
   endpoints:
     web:
       exposure:
-        include: "*"
+        # "*" exposait aussi heapdump, env, shutdown… : seulement ce qui est utilisé
+        #include: "*"
+        include: health,info,prometheus
 
 server:
   port: 8082

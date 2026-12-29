@@ -72,15 +72,21 @@ management:
   endpoint:
     health:
       show-details: always
-    shutdown:
-      access: unrestricted
+      # /actuator/health/liveness et /readiness (healthchecks compose, probes Kubernetes)
+      probes:
+        enabled: true
+    # shutdown désactivé : POST /actuator/shutdown arrêtait le service (actuator en permitAll)
+    #shutdown:
+    #  access: unrestricted
   health:
     circuitbreakers:
       enabled: true
   endpoints:
     web:
       exposure:
-        include: "*"
+        # "*" exposait aussi heapdump, env, shutdown… : seulement ce qui est utilisé
+        #include: "*"
+        include: health,info,prometheus,refresh
 
 logging:
   level:

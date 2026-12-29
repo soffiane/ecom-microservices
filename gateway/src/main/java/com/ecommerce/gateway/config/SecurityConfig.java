@@ -34,6 +34,9 @@ public class SecurityConfig {
                 .authorizeExchange(exchange -> exchange
                         // dashboard Eureka (routes /eureka/main et /eureka/**) : public, comme avant la sécurité
                         .pathMatchers("/eureka/**").permitAll()
+                        // probes pour le healthcheck Docker / Kubernetes : statut seul (UP/DOWN), sans détails ;
+                        // /actuator/health complet (détails des dépendances) reste derrière un token
+                        .pathMatchers("/actuator/health/liveness", "/actuator/health/readiness").permitAll()
                         .pathMatchers("/products/**").hasRole("PRODUCT")
                         // inscription libre : création de compte sans token (le compte reçoit ensuite le rôle USER)
                         .pathMatchers(HttpMethod.POST, "/users").permitAll()

@@ -26,7 +26,9 @@ import static org.mockito.Mockito.when;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "eureka.client.enabled=false",
         "spring.cloud.config.enabled=false",
-        "spring.security.oauth2.resourceserver.jwt.issuer-uri=http://localhost:8088/realms/ecom-app"
+        "spring.security.oauth2.resourceserver.jwt.issuer-uri=http://localhost:8088/realms/ecom-app",
+        // comme gateway.yml (non chargé ici : config-server désactivé)
+        "management.endpoint.health.probes.enabled=true"
 })
 class SecurityRulesTest {
 
@@ -81,6 +83,13 @@ class SecurityRulesTest {
     @Test
     void eurekaDashboard_shouldBePublic() {
         assertThat(status("/eureka/main", null)).isNotIn(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN);
+    }
+
+    @Test
+    void healthProbes_shouldBePublicButFullHealthShouldRequireToken() {
+        assertThat(status("/actuator/health/liveness", null)).isEqualTo(HttpStatus.OK);
+        assertThat(status("/actuator/health/readiness", null)).isEqualTo(HttpStatus.OK);
+        assertThat(status("/actuator/health", null)).isEqualTo(HttpStatus.UNAUTHORIZED);
     }
 
     @Test

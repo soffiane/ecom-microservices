@@ -5,28 +5,35 @@ Backend e-commerce découpé en microservices Spring Boot : catalogue produits, 
 ## Architecture
 
 ```text
-                 ┌──────────────┐      ┌──────────────┐
-                 │ config-server│      │    eureka    │
-                 │    :8888     │      │    :8761     │
-                 └──────┬───────┘      └──────┬───────┘
-          config (au démarrage)        enregistrement / découverte
-        ┌───────────────┼─────────────────────┼───────────────┐
-        ▼               ▼                     ▼               ▼
- ┌─────────────┐ ┌─────────────┐       ┌─────────────┐
- │ product     │ │ user        │◄──────│ order       │
- │ :8081       │ │ :8082       │  HTTP │ :8083       │
- │ PostgreSQL  │ │ MongoDB     │       │ PostgreSQL  │
- └─────────────┘ └─────────────┘       └──────┬──────┘
-        ▲                                     │ HTTP (load-balancé via Eureka)
-        └─────────────────────────────────────┘
+                         client (Postman, frontend)
+                    (1) token │            │ (2) Authorization: Bearer <JWT>
+                              ▼            ▼
+                   ┌──────────────┐   ┌──────────────┐      ┌──────────────┐  ┌──────────────┐
+                   │   Keycloak   │   │   gateway    │      │ config-server│  │    eureka    │
+                   │    :8088     │   │    :8080     │      │    :8888     │  │    :8761     │
+                   └──────────────┘   └──────┬───────┘      └──────────────┘  └──────────────┘
+                                             │ lb:// (Eureka)   config au démarrage, enregistrement / découverte
+              ┌──────────────────────────────┼──────────────────────────────┐
+              ▼                              ▼                              ▼
+       ┌─────────────┐                ┌─────────────┐                ┌─────────────┐
+       │ product     │◄───────────────│ order       │───────────────►│ user        │
+       │ :8081       │  HTTP (Eureka) │ :8083       │  HTTP (Eureka) │ :8082       │
+       │ PostgreSQL  │                │ PostgreSQL  │                │ MongoDB     │
+       └─────────────┘                └──────┬──────┘                └─────────────┘
+                                             │ OrderCreatedEvent (Kafka, topic order.exchange.new)
+                                             ▼
+                                      ┌─────────────┐
+                                      │ notification│
+                                      │ :8086       │
+                                      └─────────────┘
 ```
 
 | Module | Nom applicatif | Port | Stockage | API |
 |---|---|---|---|---|
 | `config-server/` | `config-server` | 8888 | fichiers YAML (`config/`) | — |
 | `eureka/` | `eureka` | 8761 | — | tableau de bord Eureka |
-| `gateway/` | `gateway` | 8080 | — | point d'entrée : `/api/v1/**` routé vers les services (en cours) |
-| `product/` | `product-service` | 8081 | PostgreSQL (JPA) | `/api/v1/products` |
+| `gateway/` | `gateway` | 8080 | — | point d'entrée : chemins courts (`/products`, `/users`, `/orders`, `/cart`) réécrits vers `/api/v1/...` des services |
+| `product/` | `product-service` | 8081 | PostgreSQL (JPA + Flyway) | `/api/v1/products` |
 | `user/` | `user-service` | 8082 | MongoDB | `/api/v1/users` |
 | `order/` | `order-service` | 8083 | PostgreSQL (JPA + Flyway, schéma `order_service`) | `/api/v1/cart`, `/api/v1/orders` |
 | `notification/` | `notification` | 8086 | — (consomme les événements de commande sur Kafka) | — |
@@ -39,7 +46,11 @@ Chaque module est un **projet Maven indépendant** avec son propre `mvnw` (pas d
 
 ### Prérequis
 - JDK 21, Docker (obligatoire aussi pour les tests : Testcontainers).
-- Une instance MongoDB sur `localhost:27017` pour `user-service` (le service MongoDB du `docker-compose.yaml` est commenté).
+- Les bases de données sont dans le cloud (PostgreSQL, MongoDB Atlas), configurées par les fichiers `.env` : les conteneurs PostgreSQL, pgAdmin, MongoDB et mongo-express du `docker-compose.yaml` sont **commentés**.
+
+  | Avant | Après |
+  |---|---|
+  | conteneurs `postgres` (16, port 5432), `pgadmin` (5050), `mongo` (27017) et `mongo-express` dans le compose | services commentés ; `POSTGRES_*`, `DB_*` et `MONGODB_URI` pointent vers les bases cloud. Pour revenir en local : décommenter les services et remettre les URL `localhost` dans les `.env` |
 
 ### Variables d'environnement
 
@@ -49,7 +60,7 @@ Chaque module est un **projet Maven indépendant** avec son propre `mvnw` (pas d
 | product | `POSTGRES_URL`, `POSTGRES_USERNAME`, `POSTGRES_PASSWORD`, RabbitMQ |
 | user | `MONGODB_URI` (défaut : `mongodb://localhost:27017/user`), RabbitMQ, Keycloak : `KEYCLOAK_URL` (défaut `http://localhost:8088`), `KEYCLOAK_REALM` (défaut `ecom-app`), `KEYCLOAK_ADMIN_CLIENT_ID` (défaut `admin-cli`), `KEYCLOAK_ADMIN_USERNAME`, `KEYCLOAK_ADMIN_PASSWORD`, `KEYCLOAK_APP_CLIENT_UID` (UUID interne du client `oauth2-pkce`) |
 | config-server | RabbitMQ |
-| notification | — (Kafka sur `localhost:9092`, en dur) |
+| notification | — (Kafka en dur : `localhost:9092`, `kafka:29092` en profil `docker`) |
 
 RabbitMQ = `RABBITMQ_HOST`, `RABBITMQ_PORT`, `RABBITMQ_USERNAME`, `RABBITMQ_PASSWORD`, `RABBITMQ_VIRTUAL_HOST` (défauts : broker local, `guest`).
 
@@ -57,9 +68,18 @@ Chaque module a un fichier **`.env`** (gitignoré, jamais commité) avec ses val
 
 ### Ordre de lancement
 
+Le `docker-compose.yaml` racine contient **tout** : l'infrastructure (RabbitMQ, Redis, Kafka, kafka-ui, Keycloak), l'observabilité (Loki, Alloy, Prometheus, Grafana, Zipkin) et les 7 applications (images `soffiane/<module>`, voir [Dockerisation des services](#dockerisation-des-services)). Il n'utilise pas de profils compose.
+
+**Tout dans Docker** :
 ```bash
-docker compose up -d                 # racine : PostgreSQL 16, pgAdmin, RabbitMQ, Redis, Kafka, kafka-ui, Keycloak
-(cd loki && docker compose up -d)    # observabilité : Loki, Alloy, Prometheus, Grafana, Zipkin
+deploy/docker/build-images-jib.sh    # construit les 7 images (Git Bash)
+docker compose up -d                 # infrastructure + observabilité + applications
+```
+Les applications attendent que config-server et eureka soient *healthy*. Seuls la gateway (8080), config-server (8888), eureka (8761), Keycloak (8088) et les outils sont exposés.
+
+**Applications lancées depuis l'IDE ou Maven** : ne démarrer que l'infrastructure et l'observabilité, sinon les conteneurs des applications occupent les ports 8080, 8761 et 8888 :
+```bash
+docker compose up -d rabbitmq redis kafka kafka-ui keycloak read write backend loki-gateway alloy prometheus grafana zipkin
 
 cd config-server && ./mvnw spring-boot:run   # 1. configuration
 cd eureka        && ./mvnw spring-boot:run   # 2. registre de services
@@ -73,9 +93,14 @@ cd gateway       && ./mvnw spring-boot:run   # 4. facultatif : point d'entrée s
 Sous Windows PowerShell : `.\mvnw.cmd`. Lancer les services depuis la racine du dépôt si l'on veut que leurs logs arrivent dans `logs/` (lu par Alloy).
 
 ### Configuration
-- Les services ne contiennent que leur nom et `spring.config.import: optional:configserver:http://localhost:8888`. **La vraie configuration est dans `config-server/src/main/resources/config/<nom>-service.yml`.**
+- Les services ne contiennent que leur nom et `spring.config.import: optional:configserver:http://localhost:8888`. **La vraie configuration est dans `config-server/src/main/resources/config/<nom applicatif>.yml`** (`product-service.yml`, `gateway.yml`…), et dans `<nom applicatif>-docker.yml` pour le profil `docker`. eureka et notification gardent leur propre `application.yaml`.
 - Le config-server tourne en profil `native` sur un chemin absolu : une modification des YAML est servie sans redémarrer le config-server (les services, eux, doivent être redémarrés ou rafraîchis via Spring Cloud Bus).
 - `order-service` n'a besoin d'aucune préparation de base : Flyway crée le schéma `order_service` et applique `order/src/main/resources/db/migration` (`V1` tables panier/commandes, `V2` `user_id` en `varchar`).
+- `product-service` aussi : Flyway applique `product/src/main/resources/db/migration` (`V1` table `products`) et Hibernate ne fait que valider (`ddl-auto: validate`). Une base déjà créée par l'ancien `ddl-auto: update` est marquée en version 1 au premier démarrage (`baseline-on-migrate`), sans être modifiée. Toute évolution du schéma passe par un nouveau fichier `V<n>__*.sql`.
+
+  | Avant | Après |
+  |---|---|
+  | `ddl-auto: update` : Hibernate modifie la base tout seul, sans historique | Flyway (`V1__create_products_table.sql`) + `ddl-auto: validate` ; l'ancienne valeur reste en commentaire dans `product-service.yml` / `product-service-docker.yml` |
 
 ## API
 
@@ -90,6 +115,7 @@ Swagger UI sur chaque service : `http://localhost:<port>/swagger-ui.html` (spec 
 | PUT | `/{id}` | Remplacer un produit |
 | DELETE | `/{id}` | Supprimer (suppression physique) |
 | GET | `/search?name=` | Recherche par nom (actifs, en stock) ; 404 si aucun résultat |
+| GET | `/simulate?simulate=true` | Endpoint de test : lève une exception (500) pour simuler une panne (retry, circuit breaker) ; `false` (défaut) répond « Product service is ok » |
 
 ### user-service (`/api/v1/users`)
 | Méthode | Chemin | Description |
@@ -125,7 +151,7 @@ Les prix stockés sont **unitaires** ; les totaux sont calculés `prix × quanti
 - Un builder `RestClient` `@Primary` non load-balancé est déclaré à part : sans lui le client Eureka utiliserait le builder load-balancé et ne pourrait pas s'enregistrer.
 - Un 404 distant (`HttpClientErrorException.NotFound`) est converti en « introuvable » ; les autres erreurs distantes remontent en 500.
 - `@LoadBalanced` ne répartit que les appels **sortants** d'order.
-- Pas de timeout sur ces clients.
+- **Timeouts** sur ces clients (`ObservatoryConfiguration.requestFactory`, client HTTP du JDK) : 2 s pour la connexion, 5 s pour la lecture. Un délai dépassé lève `ResourceAccessException`, donc il est réessayé par le retry de `addToCart`. Avant : aucun délai, un service lent bloquait un thread d'order indéfiniment.
 - **Retry + circuit breaker (Resilience4j)** sur `addToCart` : `@CircuitBreaker(name = "productService")` et `@Retry(name = "retryBreaker", fallbackMethod = "addToCartFallback")`, configurés dans `config/order-service.yml`. Le circuit breaker (`productService`) a une fenêtre de 10 appels, s'ouvre à 50 % d'échecs à partir de 5 appels, reste ouvert 10 s puis autorise 3 appels d'essai ; il ignore les erreurs métier (`ignoreExceptions`). Le retry (`retryBreaker`) fait 3 tentatives espacées d'1 s, **uniquement sur les erreurs réseau** (`retryExceptions: ResourceAccessException`). Si user-service ou product-service est injoignable après les 3 tentatives, ou si le circuit est ouvert (`CallNotPermittedException`, ni appel ni retry), le fallback logue l'erreur et renvoie **503** « A remote service is unavailable, please retry later ». Les erreurs métier ne sont ni réessayées, ni converties, ni comptées par le circuit breaker : elles gardent leur statut (404 produit/utilisateur introuvable, 400 stock insuffisant). Détails dans le chapitre Tolérance aux pannes.
   - Le fallback doit **relancer une exception** : s'il se termine normalement, l'ajout est considéré réussi (201) alors que rien n'est enregistré.
   - Un fallback par type d'exception technique, jamais `Exception` : sinon il intercepte aussi les erreurs métier (produit introuvable → 201).
@@ -164,7 +190,7 @@ Un **point d'entrée unique** placé devant les microservices. Le client ne conn
 | Transformation requête/réponse | ✅ réécriture de chemin (`RewritePath`, `SetPath`) |
 | Circuit breaker | ✅ routes product, user, order et `/eureka/main` : `gatewayBreaker`, fallback 503 (`FallbackController`) |
 | Traces distribuées | ✅ via Zipkin, échantillonnage à 100 % |
-| Authentification / autorisation | ⏳ `JwtAuthFilter` écrit mais désactivé, validation du JWT à faire |
+| Authentification / autorisation | ✅ JWT Keycloak validé et rôles vérifiés par route (`SecurityConfig`, voir [Sécurité avec Keycloak](#sécurité-avec-keycloak)) |
 | Rate limiting | ✅ route product : `RequestRateLimiter` + `RedisRateLimiter` (1 requête/s), Redis requis (voir Tolérance aux pannes) |
 | Agrégation de données de plusieurs services | ❌ |
 
@@ -174,6 +200,10 @@ Les **filtres** interceptent les requêtes entrantes et les réponses :
 - les filtres de route ne s'appliquent qu'à leur route (`RewritePath`, `SetPath`…).
 
 `LoggingFilter` et `JwtAuthFilter` sont dans `gateway/filter/`, désactivés (`@Component` commenté).
+
+| Avant | Après |
+|---|---|
+| `JwtAuthFilter` (`WebFilter`) : refuse les requêtes sans en-tête `Bearer`, mais ne valide pas le token (TODO) | `config/SecurityConfig` (resource server OAuth2) : signature et émetteur du JWT vérifiés avec les clés de Keycloak, rôles client contrôlés par route ; `JwtAuthFilter` reste dans le code, `@Component` commenté |
 
 ## Comparaison entre configuration yml et code java
 ![Routes de l'API gateway : configuration YAML ou code Java](images/api%20gateway%20routes%20yaml%20vs%20java%20code%20config.png)
@@ -191,7 +221,7 @@ Les **filtres** interceptent les requêtes entrantes et les réponses :
   | `/products/**` | `lb://PRODUCT-SERVICE` | `/api/v1/products/**` |
   | `/users/**` | `lb://USER-SERVICE` | `/api/v1/users/**` |
   | `/orders/**`, `/cart/**` | `lb://ORDER-SERVICE` | `/api/v1/orders/**`, `/api/v1/cart/**` |
-  | `/eureka/main` | `http://localhost:8761` | `/` |
+  | `/eureka/main` | `http://localhost:8761` (propriété `eureka.dashboard.url`, `http://eureka:8761` en profil `docker`) | `/` |
 
   Exemple : `GET http://localhost:8080/products/12` → `GET /api/v1/products/12` sur une instance de product-service. Les chemins `/api/v1/...` ne sont pas routés par la gateway.
 - **Traces** : la gateway est échantillonnée à 100 %, car sa décision d'échantillonnage est propagée aux services. La propagation de la trace vers les services nécessite `spring-boot-starter-actuator` dans la gateway.
@@ -306,10 +336,10 @@ Points d'attention :
 - **Deux niveaux de rate limiting.** Celui de la gateway ne protège que `/products/**`. `/message` n'est pas routé par la gateway : il faut l'appeler directement sur order (`:8083/message`), et c'est le rate limiter d'order qui s'applique. Avec `limitForPeriod: 1`, une rafale JMeter de 10 requêtes donne **1 succès et 9 refus** (2 et 8 quand la valeur était 2).
 - **Périodes fixes côté Resilience4j.** Les périodes du rate limiter commencent à la création du limiteur : une rafale à cheval sur deux périodes peut obtenir le quota des deux. Côté gateway, `RedisRateLimiter` utilise un *token bucket*.
 - **Statut des refus.** Les deux rate limiters répondent **429** : JMeter compte les refus directement sur le code HTTP.
-- **Redis** : la gateway dépend de `spring-boot-starter-data-redis-reactive` et se connecte au Redis par défaut (`localhost:6379`, aucune propriété `spring.data.redis` dans `gateway.yml`). Redis est lancé par le `docker-compose.yaml` racine (service `redis`, conteneur `shop-redis`). Si Redis est injoignable, `RedisRateLimiter` laisse passer les requêtes.
+- **Redis** : la gateway dépend de `spring-boot-starter-data-redis-reactive` et se connecte au Redis par défaut (`localhost:6379`, aucune propriété `spring.data.redis` dans `gateway.yml`) ; en profil `docker`, `gateway-docker.yml` fixe `spring.data.redis.host: redis`. Redis est lancé par le `docker-compose.yaml` racine (service `redis`, conteneur `shop-redis`). Si Redis est injoignable, `RedisRateLimiter` laisse passer les requêtes sans erreur.
 - **Ordre retry / circuit breaker dans order.** Resilience4j enveloppe `Retry( CircuitBreaker( méthode ) )`. Le fallback doit être sur `@Retry` (l'extérieur) : posé sur `@CircuitBreaker`, il convertirait l'erreur réseau avant que le retry la voie, et il n'y aurait qu'une tentative. Les fallbacks sont **typés** (`ResourceAccessException`, `CallNotPermittedException`) : un fallback qui prend `Exception` transformerait aussi les erreurs métier en 503, et `retryExceptions` évite de réessayer une erreur métier qui ne changera pas.
 - **Tests** (`OrderIntegrationTest`) : 3 tentatives puis 503 quand user-service est injoignable, 503 sans appel quand le circuit est ouvert, 404 et un seul appel quand le produit n'existe pas (erreur non comptée par le circuit breaker), 429 au 3e appel à `/message` (le profil `test` fixe `limitForPeriod: 2` et une période d'1 h pour éviter un changement de période en cours de test).
-- **Pas de timeout** sur les clients HTTP d'order (`ProductClient`, `UserClient`). Le seul délai maximal est celui de la gateway (1 s, retries compris).
+- **Timeouts** sur les clients HTTP d'order (`ProductClient`, `UserClient`) : 2 s de connexion, 5 s de lecture. Derrière la gateway, son délai d'1 s (retries compris) coupe la requête avant.
 - **Pas encore utilisés** : bulkhead, cache, traitement asynchrone, retry et rate limiting sur les autres routes de la gateway.
 
 ## Communication asynchrone (RabbitMQ)
@@ -401,6 +431,14 @@ RABBITMQ_VIRTUAL_HOST=<utilisateur>
 ## Kafka, Spring Cloud Function et Spring Cloud Stream
 
 La communication asynchrone order → notification est passée de RabbitMQ à **Kafka**, via **Spring Cloud Stream** : le code ne dépend plus du broker, seul le *binder* (dépendance Maven) et la configuration YAML changent. Le code RabbitMQ est conservé en commentaire (`RabbitMQConfiguration`, `@RabbitListener`, `RabbitTemplate`).
+
+| | Avant (RabbitMQ, commenté) | Après (Kafka + Spring Cloud Stream) |
+|---|---|---|
+| Envoi (order) | `rabbitTemplate.convertAndSend(exchangeName, orderKey, event)` | `streamBridge.send("placeOrder-out-0", event)` |
+| Réception (notification) | `@RabbitListener(queues = "${rabbitmq.queue.name}")` | bean `Consumer<OrderCreatedEvent> consumeOrderEvent()` |
+| Topologie | beans `Queue` / `TopicExchange` / `Binding` dans `RabbitMQConfiguration` (order et notification) | créée par le binder à partir du YAML (`spring.cloud.stream.bindings.*`) |
+| Destination | exchange `order.exchange` → clé `order.key` → file `order.queue` | topic `order.exchange.new`, groupe `notification-group` |
+| Dépendances | `spring-boot-starter-amqp` / `-rabbitmq` | `spring-cloud-stream` + `spring-cloud-stream-binder-kafka` |
 
 ### Kafka
 **Apache Kafka** est une plateforme open source distribuée de **streaming d'événements**, sur le modèle **publish / subscribe**.
@@ -543,7 +581,7 @@ Spring Cloud Stream relie ces fonctions à un broker :
 
 **Points d'attention**
 - L'événement est toujours envoyé **dans la transaction, avant le commit** (pas d'*outbox*) ; si Kafka est injoignable, l'envoi bloque jusqu'au délai du producer Kafka (`max.block.ms`, 60 s par défaut) avant d'échouer.
-- Le broker `localhost:9092` est écrit en dur dans les deux YAML (pas de variable d'environnement).
+- Le broker est écrit en dur (pas de variable d'environnement) : `localhost:9092` en local, `kafka:29092` en profil `docker` (`order-service-docker.yml`, `notification/application-docker.yaml`). Depuis un conteneur, jamais `kafka:9092` : sur ce port le broker annonce `localhost:9092`, et le client essaie de se reconnecter à son propre conteneur (l'envoi bloque 60 s, la gateway renvoie 503).
 - Spring Cloud Bus (rafraîchissement de configuration) passe toujours par RabbitMQ pour config-server, product et user ; il est désactivé dans order.
 
 ## Sécurité avec Keycloak
@@ -632,7 +670,7 @@ La réponse contient l'`access_token`, à envoyer ensuite dans `Authorization: B
 En général, on branche Keycloak sur la **gateway**, qui fait toutes les vérifications en amont : token valide, puis rôle requis par la route. Les services derrière restent simples. Ici :
 - la **gateway** vérifie le token et les rôles de chaque route ;
 - **user-service** vérifie aussi le token lui-même (sans contrôle de rôle), car il est joignable directement sur le port 8082 et crée des comptes Keycloak ;
-- **product** et **order** ne vérifient rien : ils comptent sur la gateway (en déploiement, seuls la gateway et Keycloak devraient être exposés).
+- **product** et **order** ne vérifient rien : ils comptent sur la gateway. Dans Docker, leurs ports ne sont pas publiés : seuls la gateway et Keycloak sont joignables pour les clients.
 
 ```text
  client ──(1) connexion──► Keycloak :8088 ──(2) JWT──► client
@@ -770,20 +808,25 @@ Pour réimporter : *Realm settings* → *Action* → **Partial import** sur un r
 | 404 sur `.../clients/{uuid}/roles/USER` | `KEYCLOAK_APP_CLIENT_UID` n'est pas l'UUID de `oauth2-pkce`, ou le client n'a pas de rôle `USER`. |
 | 401 ou 403 de la gateway | Token absent ou expiré (401), ou rôle client manquant (403) : décoder le token et vérifier `resource_access.oauth2-pkce.roles`. |
 
-## Observabilité (`loki/`)
+## Observabilité
+
+| Avant | Après |
+|---|---|
+| stack lancée à part depuis `loki/` (`cd loki && docker compose up -d`) | services intégrés au `docker-compose.yaml` racine, qui lit leurs fichiers dans `loki/` (`loki-config.yaml`, `alloy-local-config.yaml`, `prometheus.yml`, `datasources/`). `loki/docker-compose.yaml` est conservé, mais ne pas lancer les deux : mêmes ports (3000, 3100, 9090, 9411) |
+| gateway nginx de Loki nommée `gateway` | renommée `loki-gateway`, pour ne pas la confondre avec la gateway Spring (Alloy et la datasource Grafana pointent sur `http://loki-gateway:3100`) |
 
 | Outil | URL | Rôle |
 |---|---|---|
 | Grafana | http://localhost:3000 | Tableaux de bord (accès anonyme admin) |
-| Prometheus | http://localhost:9090 | Métriques (`/actuator/prometheus` des 3 services, toutes les 3 s) |
+| Prometheus | http://localhost:9090 | Métriques (`/actuator/prometheus` de product, user et order, toutes les 3 s, sur `host.docker.internal:8081-8083`) : ne fonctionne qu'avec les services lancés hors Docker, leurs ports n'étant pas publiés dans Docker |
 | Loki (gateway) | http://localhost:3100 | Logs, stockage `filesystem` (volume `loki-data`) |
 | Alloy | http://localhost:12345 | Collecte des logs (fichiers `logs/*.log` + conteneurs Docker) → Loki (tenant `tenant1`) |
 | Zipkin | http://localhost:9411 | Traces distribuées |
 
-- **Logs** : chaque service écrit `logs/<nom>-service.log` avec rotation par taille et par date (le motif d'archive doit contenir `%i`).
+- **Logs** : product, user et order écrivent `logs/<nom applicatif>.log` (relatif au répertoire de lancement) avec rotation par taille et par date (le motif d'archive doit contenir `%i`). Dans Docker, Alloy lit aussi la sortie des conteneurs par le socket Docker.
 ![Logging : SLF4J, Logback et sortie des logs](images/img.png)
 - **Grafana** : datasources Loki, Prometheus et Zipkin provisionnées depuis `loki/datasources/datasources.yml` (uid fixes `prometheus` et `zipkin`). Les dashboards sont importés depuis l'interface et conservés dans le volume `grafana-data`. Pour un dashboard grafana.com (ex. 4701 « JVM (Micrometer) »), remplacer `${DS_PROMETHEUS}` par `prometheus` dans le JSON Model si l'import ne demande pas la datasource.
-- **Traces** : échantillonnage à 100 % dans les quatre applications, envoi vers Zipkin. La gateway doit elle aussi être à 100 % : sa décision d'échantillonnage est propagée aux services en aval (avec le défaut de 10 %, 9 requêtes sur 10 passées par la gateway ne seraient tracées nulle part). Dans Zipkin, filtrer par service ou par nom de span.
+- **Traces** : échantillonnage à 100 % dans les quatre applications (gateway, product, user, order ; notification n'est pas tracé), envoi vers Zipkin (`http://localhost:9411/api/v2/spans` par défaut, `http://zipkin:9411/...` en profil `docker`). La gateway doit elle aussi être à 100 % : sa décision d'échantillonnage est propagée aux services en aval (avec le défaut de 10 %, 9 requêtes sur 10 passées par la gateway ne seraient tracées nulle part). Dans Zipkin, filtrer par service ou par nom de span.
 - **Bruit exclu du tracing** (`config/ObservationConfig` dans chaque application) :
   - les requêtes `/actuator/**` (Prometheus les appelle toutes les 3 s) ;
   - les observations Spring Security sans vraie requête parente (sinon chaque appel actuator exclu laisserait deux traces orphelines « security filterchain ») ;
@@ -946,6 +989,21 @@ Avec Jib 3.3.x, le build échoue sur `Unsupported class file major version 65` m
 
 L'image de base `eclipse-temurin:21-jre-noble` contient `wget` et `curl` : les healthchecks de config-server et eureka sont `wget -q --spider http://localhost:<port>/actuator/health`.
 
+Healthcheck de config-server dans le compose (même principe pour eureka sur 8761) :
+```yaml
+    # Avant (image buildpacks : ni shell ni wget, binaire fourni par le buildpack health-checker) — conservé en commentaire
+    environment:
+      #- THC_PORT=8888
+      #- THC_PATH=/actuator/health
+    healthcheck:
+      #test: ["CMD", "/workspace/health-check"]
+    # Après (image Jib, base Temurin avec wget)
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8888/actuator/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+```
+
 ### Configuration des services dans Docker
 - Chaque service tourne dans son conteneur et appelle les autres **par leur nom de service** (`config-server:8888`, `eureka:8761`, `keycloak:8080`, `kafka:29092`, `zipkin:9411`, `redis`), à condition d'être sur le même réseau Docker (`ms_network`). Dans un conteneur, `localhost` désigne le conteneur lui-même.
 - Une configuration propre à Docker remplace les références à `localhost` : fichiers `config-server/src/main/resources/config/<application>-docker.yml` (profil `docker`), montés dans le config-server — un changement ne demande qu'un redémarrage du service, pas de rebuild.
@@ -975,9 +1033,32 @@ L'image de base `eclipse-temurin:21-jre-noble` contient `wget` et `curl` : les h
             # clés publiques lues par le réseau Docker ; avec jwk-set-uri, pas d'appel de découverte sur issuer-uri
             jwk-set-uri: http://keycloak:8080/realms/ecom-app/protocol/openid-connect/certs
   ```
-- **Zipkin** : sous Spring Boot 4, la clé est `management.tracing.export.zipkin.endpoint` (`http://zipkin:9411/api/v2/spans`) ; l'ancienne `management.zipkin.tracing.endpoint` n'est plus lue et les traces partent vers `localhost:9411`. Le service `zipkin` doit être sur `ms_network` (services) et `loki` (Grafana).
+- **Zipkin** : sous Spring Boot 4, l'ancienne clé n'est plus lue (aucune erreur) et les traces partent vers `localhost:9411`, c'est-à-dire le conteneur lui-même. Le service `zipkin` doit aussi être sur `ms_network` (services) en plus de `loki` (Grafana). Dans les `*-docker.yml` de gateway, order, product et user :
+  ```yaml
+  # Avant (clé Spring Boot 3, ignorée en Boot 4)
+  management:
+    zipkin:
+      tracing:
+        endpoint: ${ZIPKIN_URL:http://zipkin:9411/api/v2/spans}
+  # Après
+  management:
+    tracing:
+      export:
+        zipkin:
+          endpoint: ${ZIPKIN_URL:http://zipkin:9411/api/v2/spans}
+  ```
 - **Loki / Alloy** : les fichiers de configuration sont lus dans `loki/`, et la gateway nginx de Loki s'appelle `loki-gateway` pour ne pas la confondre avec la gateway Spring.
 - Les ports de product, user, order et notification sont **commentés** dans le compose : ces services ne sont joignables que par la gateway (port 8080).
+
+### Actuator et healthchecks
+
+| Avant | Après (anciens réglages conservés en commentaire) |
+|---|---|
+| `management.endpoints.web.exposure.include: "*"` : tous les endpoints exposés (dont `heapdump`, `env`), en `permitAll` | product, user : `health,info,prometheus` ; order : `+ refresh` (`@RefreshScope` de `/message`) ; config-server : `health,info,refresh,busrefresh` ; gateway : `health` (défaut) |
+| `management.endpoint.shutdown.access: unrestricted` : un `POST /actuator/shutdown` arrêtait product, user ou order | `shutdown` désactivé |
+| healthcheck Docker seulement sur config-server et eureka | probes activées (`management.endpoint.health.probes.enabled`) et healthcheck `wget …/actuator/health/readiness` sur gateway, product, user et order. La gateway laisse passer `/actuator/health/liveness` et `/readiness` sans token (statut seul) ; `/actuator/health` complet y exige un token |
+
+L'arrêt propre (*graceful shutdown* : fin des requêtes en cours avant l'arrêt) est le comportement par défaut de Spring Boot depuis la 3.4 : rien à configurer. notification n'a ni actuator ni serveur web, donc pas de healthcheck.
 
 ### Commandes Docker utiles
 ```bash
@@ -1023,8 +1104,9 @@ cd <module> && ./mvnw test                     # unitaires + intégration (Docke
 14. **Dockerisation** : images construites par Dockerfile, puis Cloud Native Buildpacks (health-checker pour les healthchecks), puis Jib (méthode active, images `soffiane/<module>`) ; configuration `*-docker.yml` par nom de service, correction de la clé Zipkin pour Boot 4, ports des services commentés (accès par la gateway).
 
 ## À venir / points ouverts
-- Sécurité : product et order restent en `permitAll` : dans Docker leurs ports ne sont pas publiés (accès uniquement par la gateway), mais hors Docker (`spring-boot:run`) ils restent joignables directement sans token ; les endpoints actuator (dont `shutdown`) sont publics dans tous les services ; un compte inscrit reçoit `USER` et peut donc lister et modifier tous les utilisateurs ; pas d'export du realm versionné dans le dépôt.
-- Résilience des appels inter-services : timeouts, `ignoreExceptions` pour que les erreurs métier (404, 400) ne comptent pas comme des échecs du circuit breaker, étendre le circuit breaker aux autres appels distants (lecture du panier, commande), un breaker par service distant.
+- Sécurité : product et order restent en `permitAll` : dans Docker leurs ports ne sont pas publiés (accès uniquement par la gateway), mais hors Docker (`spring-boot:run`) ils restent joignables directement sans token ; les endpoints actuator exposés (`health` avec détails, `info`, `prometheus`) restent publics sur product, user et order ; un compte inscrit reçoit `USER` et peut donc lister et modifier tous les utilisateurs ; pas d'export du realm versionné dans le dépôt.
+- Résilience des appels inter-services : timeouts, étendre le circuit breaker aux autres appels distants (lecture du panier, commande), un breaker par service distant dans order et dans la gateway.
+- Observabilité dans Docker : Prometheus scrute `host.docker.internal:8081-8083`, injoignable quand les services tournent dans Docker sans ports publiés (il faudrait mettre Prometheus sur `ms_network` et viser `product:8081`…) ; notification n'envoie pas de traces.
 - Le contrôle de stock à l'ajout au panier ne tient pas compte de la quantité déjà dans le panier.
 
 ## Annexe : réduire le disque virtuel de Docker Desktop (Windows / WSL2)
@@ -1059,3 +1141,55 @@ docker volume ls -q | Select-String '^pack-cache' | ForEach-Object { docker volu
    ```
    Variante si le module Hyper-V est installé : `Optimize-VHD -Path "$env:LOCALAPPDATA\Docker\wsl\disk\docker_data.vhdx" -Mode Full`.
 3. Relancer Docker Desktop.
+
+## TODO : bonnes pratiques microservices restant à mettre en place
+
+Issu d'un audit de l'architecture (décembre 2026), en vue d'un passage en production par un pipeline CI/CD. Déjà corrigé et retiré de la liste : endpoint `shutdown` et exposition `"*"` d'actuator, Flyway pour product, timeouts des appels order → product/user, probes et healthchecks des services.
+
+### 1. Bloquant avant la production
+
+| # | Manque | Constaté | Recommandation |
+|---|---|---|---|
+| 1 | **Actuator encore trop ouvert** | `health` avec `show-details: always`, `info` et `prometheus` sont publics sur product, user et order (`permitAll`) | Port de gestion séparé et non publié (`management.server.port`), `show-details: when-authorized` |
+| 2 | **config-server et Eureka sans authentification** | Aucune dépendance Spring Security : le config-server sert toute la configuration à quiconque appelle `:8888/<app>/<profil>` | Authentification (basique ou mTLS) ou réseau interne uniquement ; chiffrement `{cipher}` (bloc `encrypt:` commenté) ou gestionnaire de secrets (Vault, AWS Secrets Manager…) |
+| 3 | **Secrets** | Compte admin Keycloak `admin/admin` en clair dans le compose, mode `start-dev` (base H2) | Keycloak en `start` avec PostgreSQL et HTTPS ; secrets injectés par le pipeline, jamais dans le dépôt ni dans les images |
+| 4 | **product et order font confiance au réseau** | `permitAll` partout | Défense en profondeur (zero trust) : chaque service valide aussi le JWT, comme user |
+| 5 | **Pas de pipeline CI/CD** | Ni `.github/workflows`, ni Jenkinsfile, ni `.gitlab-ci.yml` | Par module modifié : `mvnw verify` (tests + JaCoCo), analyse statique (Sonar), scan des dépendances et des images (OWASP Dependency-Check, Trivy), `jib:build` avec un tag immuable, déploiement |
+| 6 | **Versionnement des images** | Images en `latest`, poms en `0.0.1-SNAPSHOT` | Tag = SHA du commit ou version (`<to><tags>` de Jib ou `-Djib.to.tags=`) ; ne jamais déployer `latest` |
+
+### 2. Fiabilité et cohérence des données
+
+| # | Manque | Constaté | Recommandation |
+|---|---|---|---|
+| 7 | **Événement de commande perdu ou fantôme** | Envoi dans la transaction, avant le commit, sans outbox ; Kafka en panne = requête bloquée 60 s | *Transactional outbox* (événement écrit en base dans la même transaction, publié par un relais : Debezium ou job planifié) |
+| 8 | **Pas de DLQ ni d'idempotence côté consommateur** | Un message en erreur est rejoué en boucle ; un doublon est traité deux fois | DLQ Kafka (`enableDlq` du binder), retries bornés, consommateur idempotent (`orderId` déjà traité) |
+| 9 | **Stock non réservé** | `addToCart` vérifie le stock sans le décrémenter ; pas de `@Version` dans product : deux commandes simultanées peuvent vendre le dernier article | Réservation du stock avec verrouillage optimiste (`@Version`) ; à terme une **Saga** pour la commande (réserver, payer, confirmer ou compenser) |
+| 10 | **Circuit breaker partiel** | Seul `addToCart` est protégé dans order ; un seul breaker partagé par toutes les routes de la gateway | Circuit breaker sur tous les appels distants, un breaker par service distant |
+| 11 | **Base PostgreSQL partagée** | order dans le schéma `order_service` ; product probablement sur le même serveur (à vérifier dans les `.env`) | *Database per service* : au minimum des comptes distincts limités à leur schéma |
+| 12 | **Idempotence des `POST`** | La gateway rejoue les `POST` de la route product : doublons possibles | Ne pas rejouer les `POST`, ou clé d'idempotence (`Idempotency-Key`) |
+| 13 | **Pas de pagination** | `GET /products`, `GET /users` renvoient tout | `Pageable` avec une taille maximale |
+
+### 3. Exploitation
+
+| # | Manque | Recommandation |
+|---|---|---|
+| 14 | **Ressources** : aucune limite CPU/mémoire dans le compose, aucun `jvmFlags` Jib | Limites par conteneur, `-XX:MaxRAMPercentage=75` dans `<container><jvmFlags>` |
+| 15 | **Images exécutées en root** (base Temurin + Jib, sans `<container><user>` ; les Dockerfiles passaient en non-root) | `<container><user>1000</user></container>`, logs sur stdout ou répertoire inscriptible |
+| 16 | **Logs** : fichiers locaux, format texte | Logs JSON sur stdout (`logging.structured.format.console: ecs`) avec le traceId |
+| 17 | **Monitoring dans Docker** : Prometheus ne joint pas les services (ports non publiés), notification sans traces, sans métriques ni healthcheck (pas d'actuator) | Prometheus sur `ms_network` ou découverte par Eureka (`eureka_sd_configs`) ; actuator dans notification ; alertes (Alertmanager) sur 5xx, latence, circuits ouverts |
+| 18 | **Échantillonnage des traces à 100 %** | Garder en local, quelques % en production (variable par environnement) |
+| 19 | **Composants uniques** : un Eureka, un config-server, Kafka mono-nœud | En production : au moins 2 instances (ou équivalents de la plateforme, ex. Kubernetes Services/ConfigMaps), Kafka 3 brokers avec réplication |
+
+### 4. Qualité, contrats et organisation
+
+| # | Manque | Recommandation |
+|---|---|---|
+| 20 | **Pas de tests de contrat** entre order et product/user, ni entre order et notification (DTO dupliqués : un champ renommé passe inaperçu) | Spring Cloud Contract ou Pact ; schéma d'événement versionné (JSON Schema ou Avro + Schema Registry) |
+| 21 | **Pas de test de bout en bout** avec un vrai Kafka ; notification n'a qu'un `contextLoads` | Testcontainers Kafka sur le flux order → notification ; tests de fumée via la gateway après chaque déploiement |
+| 22 | **Versions incohérentes** : gateway et notification en Boot 4.2.0, les autres en 4.1.2 | Aligner (BOM commun), mises à jour automatiques (Renovate, Dependabot) |
+| 23 | **CORS et en-têtes de sécurité** absents de la gateway | CORS limité à l'origine du frontend, en-têtes de sécurité, HTTPS terminé à l'entrée |
+| 24 | **Rate limiting** limité à `/products`, clé = IP | Étendre aux autres routes, clé = utilisateur (`sub` du JWT) quand la requête est authentifiée |
+| 25 | **Realm Keycloak** non versionné | Export du realm dans le dépôt, importé au démarrage (`--import-realm`) |
+| 26 | **Documentation d'API** service par service | Specs OpenAPI agrégées dans la gateway, versionnement de l'API |
+
+Ordre conseillé : avec la mise en place du pipeline, #5, #6, #22, #20 et #21, puis #2, #3 et #15 ; avant la première production, #1, #4, #7 à #10, #14, #16 à #19 ; ensuite, le reste.

@@ -29,7 +29,9 @@ management:
   endpoints:
     web:
       exposure:
-        include: "*"
+        # "*" exposait aussi heapdump, env, shutdown… : seulement ce qui est utilisé
+        #include: "*"
+        include: health,info,refresh,busrefresh
 
 #  cloud:
 #    config:

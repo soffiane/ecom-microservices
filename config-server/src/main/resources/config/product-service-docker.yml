@@ -10,10 +10,15 @@ spring:
     driverClassName: org.postgresql.Driver
     username: ${POSTGRES_USERNAME}
     password: ${POSTGRES_PASSWORD}
+  flyway:
+    # base existante (table créée par l'ancien ddl-auto: update) : marquée en version 1, V1 n'y est pas rejoué
+    baseline-on-migrate: true
   jpa:
     database: postgresql
     hibernate:
-      ddl-auto: update
+      # schéma géré par Flyway (product/src/main/resources/db/migration) ; Hibernate vérifie seulement les entités
+      #ddl-auto: update
+      ddl-auto: validate
     database-platform: org.hibernate.dialect.PostgreSQLDialect
     show-sql: true
 server:
@@ -36,12 +41,19 @@ management:
     sampling:
       probability: 1.0
   endpoint:
-    shutdown:
-      access: unrestricted
+    health:
+      # /actuator/health/liveness et /readiness (healthchecks compose, probes Kubernetes)
+      probes:
+        enabled: true
+    # shutdown désactivé : POST /actuator/shutdown arrêtait le service (actuator en permitAll)
+    #shutdown:
+    #  access: unrestricted
   endpoints:
     web:
       exposure:
-        include: "*"
+        # "*" exposait aussi heapdump, env, shutdown… : seulement ce qui est utilisé
+        #include: "*"
+        include: health,info,prometheus
 
 logging:
   level:

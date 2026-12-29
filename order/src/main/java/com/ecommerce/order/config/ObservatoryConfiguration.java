@@ -9,10 +9,15 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.client.ClientHttpRequestFactory;
 import org.springframework.http.client.ClientHttpRequestInterceptor;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
+
+import java.net.http.HttpClient;
+import java.time.Duration;
 
 @Configuration
 public class ObservatoryConfiguration {
@@ -66,8 +71,21 @@ public class ObservatoryConfiguration {
     @LoadBalanced
     public RestClient.Builder loadBalancedRestClientBuilder() {
         return RestClient.builder()
+                .requestFactory(requestFactory(CONNECT_TIMEOUT, READ_TIMEOUT))
                 .observationRegistry(observationRegistry)
                 .requestInterceptor(authorizationPropagationInterceptor());
+    }
+
+    // délais des appels vers product/user : sans eux, un service lent bloque un thread d'order indéfiniment.
+    // Un délai dépassé lève ResourceAccessException, donc réessayé par le @Retry de addToCart (mêmes valeurs que KeycloakAdminService)
+    static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(2);
+    static final Duration READ_TIMEOUT = Duration.ofSeconds(5);
+
+    static ClientHttpRequestFactory requestFactory(Duration connectTimeout, Duration readTimeout) {
+        JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(
+                HttpClient.newBuilder().connectTimeout(connectTimeout).build());
+        requestFactory.setReadTimeout(readTimeout);
+        return requestFactory;
     }
 
     // lit la requête HTTP en cours (même thread : le @Retry de addToCart est synchrone) ; hors requête, rien n'est ajouté
