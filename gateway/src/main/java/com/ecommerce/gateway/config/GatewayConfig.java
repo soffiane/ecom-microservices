@@ -15,7 +15,13 @@ import java.net.InetSocketAddress;
 @Configuration
 public class GatewayConfig {
 
-    private static final String GATEWAY_BREAKER = "gatewayBreaker";
+    // un breaker par service distant (réglages communs : resilience4j.circuitbreaker.configs.default dans gateway.yml) :
+    // avec un breaker partagé, product en panne ouvrait aussi le circuit de /users, /cart…
+    //private static final String GATEWAY_BREAKER = "gatewayBreaker";
+    static final String PRODUCT_BREAKER = "productBreaker";
+    static final String USER_BREAKER = "userBreaker";
+    static final String ORDER_BREAKER = "orderBreaker";
+    static final String EUREKA_BREAKER = "eurekaBreaker";
 
     @Bean
     public RedisRateLimiter redisRateLimiter() {
@@ -27,9 +33,13 @@ public class GatewayConfig {
 
     @Bean
     public KeyResolver keyResolver() {
-        // IP du client sans résolution DNS inverse (getHostName bloquerait le thread Netty) ; sans adresse : clé vide → 403
-        // shortcut: derrière un proxy tous les clients partagent la même IP, lire X-Forwarded-For si un proxy est ajouté
-        return exchange -> Mono.justOrEmpty(exchange.getRequest().getRemoteAddress()).map(InetSocketAddress::getHostString);
+        // requête authentifiée : clé = utilisateur (sub du JWT), un quota par compte même derrière une IP partagée ;
+        // sinon IP du client sans résolution DNS inverse (getHostName bloquerait le thread Netty) ; sans adresse : clé vide → 403
+        // shortcut: derrière un proxy les clients anonymes partagent la même IP, lire X-Forwarded-For si un proxy est ajouté
+        //return exchange -> Mono.justOrEmpty(exchange.getRequest().getRemoteAddress()).map(InetSocketAddress::getHostString);
+        return exchange -> exchange.getPrincipal()
+                .map(principal -> "user:" + principal.getName())
+                .switchIfEmpty(Mono.justOrEmpty(exchange.getRequest().getRemoteAddress()).map(InetSocketAddress::getHostString));
     }
 
     @Bean
@@ -50,25 +60,27 @@ public class GatewayConfig {
                                 .requestRateLimiter(config -> config
                                         .setKeyResolver(keyResolver())
                                         .setRateLimiter(redisRateLimiter()))
-                                .circuitBreaker(c -> c.setName(GATEWAY_BREAKER).setFallbackUri("forward:/products/fallback"))
+                                .circuitBreaker(c -> c.setName(PRODUCT_BREAKER).setFallbackUri("forward:/products/fallback"))
+                                // GET seulement : un POST arrivé au service mais dont la réponse est perdue serait créé deux fois
                                 .retry(retryConfig -> retryConfig
                                         .setRetries(3)
-                                        .setMethods(HttpMethod.GET, HttpMethod.POST))
+                                        //.setMethods(HttpMethod.GET, HttpMethod.POST))
+                                        .setMethods(HttpMethod.GET))
                                 .rewritePath("/products(?<segment>/?.*)", "/api/v1/products${segment}"))
                         .uri("lb://PRODUCT-SERVICE"))
                 .route("user-service", r -> r.path("/users/**")
                         .filters(f -> f
-                                .circuitBreaker(c -> c.setName(GATEWAY_BREAKER).setFallbackUri("forward:/users/fallback"))
+                                .circuitBreaker(c -> c.setName(USER_BREAKER).setFallbackUri("forward:/users/fallback"))
                                 .rewritePath("/users(?<segment>/?.*)", "/api/v1/users${segment}"))
                         .uri("lb://USER-SERVICE"))
                 .route("order-service", r -> r.path("/orders/**", "/cart/**")
                         .filters(f -> f
-                                .circuitBreaker(c -> c.setName(GATEWAY_BREAKER).setFallbackUri("forward:/orders/fallback"))
+                                .circuitBreaker(c -> c.setName(ORDER_BREAKER).setFallbackUri("forward:/orders/fallback"))
                                 .rewritePath("/(?<resource>orders|cart)(?<segment>/?.*)", "/api/v1/${resource}${segment}"))
                         .uri("lb://ORDER-SERVICE"))
                 .route("eureka-service", r -> r.path("/eureka/main")
                         .filters(p -> p
-                                .circuitBreaker(c -> c.setName(GATEWAY_BREAKER).setFallbackUri("forward:/eureka/fallback"))
+                                .circuitBreaker(c -> c.setName(EUREKA_BREAKER).setFallbackUri("forward:/eureka/fallback"))
                                 .setPath("/"))
                         .uri(eurekaUrl))
                 .route("eureka-server-static", r -> r.path("/eureka/**")

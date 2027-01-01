@@ -51,7 +51,9 @@ management:
   tracing:
     sampling:
       # défaut 0.1 ; la décision de la gateway est propagée aux services en aval
-      probability: 1.0
+      # 1.0 en local (toutes les requêtes) ; en production quelques % : TRACING_SAMPLING_PROBABILITY=0.1
+      #probability: 1.0
+      probability: ${TRACING_SAMPLING_PROBABILITY:1.0}
   endpoint:
     health:
       show-details: always
@@ -74,8 +76,11 @@ management:
 #circuit-breaker
 resilience4j:
   circuitbreaker:
-    instances:
-      gatewayBreaker:
+    # un breaker par route (productBreaker, userBreaker, orderBreaker, eurekaBreaker), mêmes réglages pour tous
+    #instances:
+    #  gatewayBreaker:
+    configs:
+      default:
         registerHealthIndicator: true
         slidingWindowSize: 10
         minimumNumberOfCalls: 5

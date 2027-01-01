@@ -5,7 +5,8 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.1.2</version>
+        <!-- 4.1.2 avant l'alignement sur gateway, eureka et notification -->
+        <version>4.2.0</version>
         <relativePath/> <!-- lookup parent from repository -->
     </parent>
     <groupId>com.ecommerce</groupId>
@@ -28,7 +29,7 @@
     </scm>
     <properties>
         <java.version>21</java.version>
-        <spring-cloud.version>2025.1.4</spring-cloud.version>
+        <!-- 2025.1.4 avant l'alignement --><spring-cloud.version>2026.0.0</spring-cloud.version>
         <springdoc.version>3.2.0</springdoc.version>
     </properties>
     <dependencyManagement>
@@ -207,6 +208,14 @@
                         <!--                            <password>${env.REGISTRY_PASSWORD}</password>-->
                         <!--                        </auth>-->
                     </to>
+                    <container>
+                        <!-- heap = 75 % de la mémoire du conteneur (mem_limit du compose) au lieu de 25 % par défaut -->
+                        <jvmFlags>
+                            <jvmFlag>-XX:MaxRAMPercentage=75</jvmFlag>
+                        </jvmFlags>
+                        <!-- non root : uid 1000 (utilisateur ubuntu de l'image Temurin noble) -->
+                        <user>1000</user>
+                    </container>
                 </configuration>
             </plugin>
         </plugins>

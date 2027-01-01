@@ -1,5 +1,6 @@
 package com.ecommerce.gateway.config;
 
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -64,8 +65,9 @@ class GatewayConfigTest {
     @BeforeEach
     void setUp() {
         when(rateLimiter.isAllowed(anyString(), anyString())).thenReturn(Mono.just(new RateLimiter.Response(true, Map.of())));
-        // un seul breaker pour toutes les routes, partagé par les tests du contexte
-        circuitBreakerRegistry.circuitBreaker("gatewayBreaker").reset();
+        // breakers partagés par les tests du contexte
+        //circuitBreakerRegistry.circuitBreaker("gatewayBreaker").reset();
+        circuitBreakerRegistry.getAllCircuitBreakers().forEach(CircuitBreaker::reset);
     }
 
     private MockServerWebExchange exchange(String pathAndQuery) {
@@ -199,6 +201,42 @@ class GatewayConfigTest {
         verify(rateLimiter, times(1)).isAllowed("product-service", "client-host");
         assertEquals(4, attempts.get());
         assertEquals(HttpStatus.SERVICE_UNAVAILABLE, exchange.getResponse().getStatusCode());
+        // breaker propre à product : l'échec n'est pas compté pour les autres services
+        assertEquals(1, circuitBreakerRegistry.circuitBreaker(GatewayConfig.PRODUCT_BREAKER).getMetrics().getNumberOfFailedCalls());
+        assertEquals(0, circuitBreakerRegistry.circuitBreaker(GatewayConfig.USER_BREAKER).getMetrics().getNumberOfFailedCalls());
+    }
+
+    @Test
+    void productRoute_shouldNotRetryPostWhenServiceIsDown() {
+        //given - a POST may have been processed even if its response was lost: retrying it could create a duplicate
+        AtomicInteger attempts = new AtomicInteger();
+        MockServerWebExchange exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/products")
+                .remoteAddress(InetSocketAddress.createUnresolved("client-host", 50000)));
+
+        //when
+        forward(exchange, ex -> Mono.defer(() -> {
+            attempts.incrementAndGet();
+            return Mono.error(new ConnectException("Connection refused"));
+        }));
+
+        //then - a single attempt, then the fallback
+        assertEquals(1, attempts.get());
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, exchange.getResponse().getStatusCode());
+    }
+
+    @Test
+    void keyResolver_shouldUseAuthenticatedUserBeforeClientIp() {
+        //given - two users behind the same IP get their own quota
+        MockServerWebExchange exchange = MockServerWebExchange.builder(MockServerHttpRequest.get("/products")
+                        .remoteAddress(InetSocketAddress.createUnresolved("client-host", 50000)))
+                .principal(() -> "keycloak-user-id")
+                .build();
+
+        //when
+        String key = keyResolver.resolve(exchange).block();
+
+        //then
+        assertEquals("user:keycloak-user-id", key);
     }
 
     @Test

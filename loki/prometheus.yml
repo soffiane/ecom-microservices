@@ -11,20 +11,26 @@ scrape_configs:
     metrics_path: '/actuator/prometheus'
     scrape_interval: 3s
     static_configs:
-      - targets: ['host.docker.internal:8081']
+      # host.docker.internal : service lancé depuis l'IDE ; product:8081 : conteneur (réseau ms_network).
+      # Celui qui ne tourne pas apparaît DOWN dans Status > Targets, c'est normal.
+      - targets: ['host.docker.internal:8081', 'product:8081']
         labels:
           application: 'product-service'
   - job_name: 'user-service'
     metrics_path: '/actuator/prometheus'
     scrape_interval: 3s
     static_configs:
-      - targets: ['host.docker.internal:8082']
+      # host.docker.internal : service lancé depuis l'IDE ; user:8082 : conteneur (réseau ms_network).
+      # Celui qui ne tourne pas apparaît DOWN dans Status > Targets, c'est normal.
+      - targets: ['host.docker.internal:8082', 'user:8082']
         labels:
           application: 'user-service'
   - job_name: 'order-service'
     metrics_path: '/actuator/prometheus'
     scrape_interval: 3s
     static_configs:
-      - targets: ['host.docker.internal:8083']
+      # host.docker.internal : service lancé depuis l'IDE ; order:8083 : conteneur (réseau ms_network).
+      # Celui qui ne tourne pas apparaît DOWN dans Status > Targets, c'est normal.
+      - targets: ['host.docker.internal:8083', 'order:8083']
         labels:
           application: 'order-service'

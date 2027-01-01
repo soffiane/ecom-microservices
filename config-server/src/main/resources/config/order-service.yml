@@ -63,10 +63,14 @@ eureka:
 management:
   tracing:
     sampling:
-      probability: 1.0
+      # 1.0 en local (toutes les requêtes) ; en production quelques % : TRACING_SAMPLING_PROBABILITY=0.1
+      #probability: 1.0
+      probability: ${TRACING_SAMPLING_PROBABILITY:1.0}
   endpoint:
     health:
-      show-details: always
+      # détails (base, Kafka, disque…) réservés aux appelants authentifiés : actuator est en permitAll dans order
+      #show-details: always
+      show-details: when-authorized
       # /actuator/health/liveness et /readiness (healthchecks compose, probes Kubernetes)
       probes:
         enabled: true

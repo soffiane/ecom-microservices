@@ -147,6 +147,14 @@
                         <!--                            <password>${env.REGISTRY_PASSWORD}</password>-->
                         <!--                        </auth>-->
                     </to>
+                    <container>
+                        <!-- heap = 75 % de la mémoire du conteneur (mem_limit du compose) au lieu de 25 % par défaut -->
+                        <jvmFlags>
+                            <jvmFlag>-XX:MaxRAMPercentage=75</jvmFlag>
+                        </jvmFlags>
+                        <!-- non root : uid 1000 (utilisateur ubuntu de l'image Temurin noble) -->
+                        <user>1000</user>
+                    </container>
                 </configuration>
             </plugin>
         </plugins>

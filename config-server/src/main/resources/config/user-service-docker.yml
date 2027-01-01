@@ -35,7 +35,9 @@ management:
       zipkin:
         endpoint: ${ZIPKIN_URL:http://zipkin:9411/api/v2/spans}
     sampling:
-      probability: 1.0
+      # 1.0 en local (toutes les requêtes) ; en production quelques % : TRACING_SAMPLING_PROBABILITY=0.1
+      #probability: 1.0
+      probability: ${TRACING_SAMPLING_PROBABILITY:1.0}
   endpoint:
     health:
       # /actuator/health/liveness et /readiness (healthchecks compose, probes Kubernetes)
@@ -58,15 +60,23 @@ logging:
   level:
     root: info
     com.ecommerce.user: trace
+  # conteneur : logs JSON (ECS, avec traceId/spanId) sur la sortie standard, lus par Alloy via Docker ;
+  # le fichier logs/ n'était monté nulle part (perdu avec le conteneur) et empêche de tourner en non-root
+  structured:
+    format:
+      console: ecs
+  # vide : annule logging.file.name du fichier de base, que config-server sert aussi avec le profil docker
   file:
-    name: logs/user-service.log
-    pattern: "%d{yyyy-MM-dd HH:mm:ss} %-5level %logger{36} - %msg%n"
-  logback:
-    rollingpolicy:
-      # %i obligatoire : rotation par taille + date (SizeAndTimeBasedRollingPolicy)
-      file-name-pattern: logs/user-service-%d{yyyy-MM-dd}.%i.log.gz
-      max-file-size: 10MB
-      max-history: 30
+    name: ""
+  #file:
+  #  name: logs/user-service.log
+  #  pattern: "%d{yyyy-MM-dd HH:mm:ss} %-5level %logger{36} - %msg%n"
+  #logback:
+  #  rollingpolicy:
+  #    # %i obligatoire : rotation par taille + date (SizeAndTimeBasedRollingPolicy)
+  #    file-name-pattern: logs/user-service-%d{yyyy-MM-dd}.%i.log.gz
+  #    max-file-size: 10MB
+  #    max-history: 30
 
 # Keycloak Admin REST API (KeycloakAdminService) : identifiants admin dans le .env, jamais en dur
 keycloak:

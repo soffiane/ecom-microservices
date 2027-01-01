@@ -18,9 +18,18 @@ spring:
           destination: order.exchange.new
           group: notification-group
           contentType: application/json
+          consumer:
+            # 3 tentatives (1 s, 2 s d'attente), puis le message part dans la DLQ au lieu d'être rejoué indéfiniment
+            max-attempts: 3
       kafka:
         binder:
           brokers: localhost:9092
+        bindings:
+          consumeOrderEvent-in-0:
+            consumer:
+              # message en échec (JSON illisible, exception du consumer) : topic order.exchange.new.dlq
+              enableDlq: true
+              dlqName: order.exchange.new.dlq
 
 #rabbitmq:
 #  exchange:

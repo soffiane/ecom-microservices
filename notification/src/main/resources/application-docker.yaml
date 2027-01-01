@@ -33,3 +33,9 @@ spring:
 
 server:
   port: 8086
+
+# conteneur : logs JSON (ECS) sur la sortie standard, lus par Alloy via Docker
+logging:
+  structured:
+    format:
+      console: ecs

@@ -165,8 +165,12 @@ services:
       - "8088:8080"
     environment:
       # KEYCLOAK_USER/PASSWORD = anciennes images (< 17), ignorées depuis
-      KC_BOOTSTRAP_ADMIN_USERNAME: admin
-      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      # compte admin du realm master, créé au premier démarrage seulement (volume vide) : à définir dans le .env racine ;
+      # admin/admin = valeur de dev par défaut. Sur un volume existant, changer le mot de passe dans la console.
+      #KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      #KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:-admin}
     volumes:
       # base H2 de start-dev (realms, utilisateurs) : sans volume, perdue à chaque recréation du conteneur
       - keycloak_data:/opt/keycloak/data
@@ -177,6 +181,8 @@ services:
     #build: ./config-server
     image: soffiane/config-server
     container_name: config-server
+    # plafond mémoire ; la JVM prend 75 % en heap (jvmFlags Jib -XX:MaxRAMPercentage=75)
+    mem_limit: 768m
     ports:
       - "8888:8888"
     environment:
@@ -206,6 +212,8 @@ services:
     #build: ./eureka
     image: soffiane/eureka
     container_name: eureka
+    # plafond mémoire ; la JVM prend 75 % en heap (jvmFlags Jib -XX:MaxRAMPercentage=75)
+    mem_limit: 768m
     ports:
       - "8761:8761"
     # cible du health-checker (image buildpacks : pas de wget/curl)
@@ -227,6 +235,8 @@ services:
     #build: ./gateway
     image: soffiane/gateway
     container_name: gateway
+    # plafond mémoire ; la JVM prend 75 % en heap (jvmFlags Jib -XX:MaxRAMPercentage=75)
+    mem_limit: 768m
     environment:
       - SPRING_PROFILES_ACTIVE=docker
       - ZIPKIN_URL=${ZIPKIN_URL}
@@ -256,6 +266,8 @@ services:
     #build: ./notification
     image: soffiane/notification
     container_name: notification
+    # plafond mémoire ; la JVM prend 75 % en heap (jvmFlags Jib -XX:MaxRAMPercentage=75)
+    mem_limit: 768m
 #    ports:
 #      - "8086:8086"
     depends_on:
@@ -277,6 +289,8 @@ services:
     #build: ./order
     image: soffiane/order
     container_name: order
+    # plafond mémoire ; la JVM prend 75 % en heap (jvmFlags Jib -XX:MaxRAMPercentage=75)
+    mem_limit: 768m
 #    ports:
 #      - "8083:8083"
     # import config-server "optional" : sans attendre qu'il soit healthy, le service démarre sans sa config
@@ -314,6 +328,8 @@ services:
     #build: ./product
     image: soffiane/product
     container_name: product
+    # plafond mémoire ; la JVM prend 75 % en heap (jvmFlags Jib -XX:MaxRAMPercentage=75)
+    mem_limit: 768m
 #    ports:
 #      - "8081:8081"
     # import config-server "optional" : sans attendre qu'il soit healthy, le service démarre sans sa config
@@ -351,6 +367,8 @@ services:
     #build: ./user
     image: soffiane/user
     container_name: user
+    # plafond mémoire ; la JVM prend 75 % en heap (jvmFlags Jib -XX:MaxRAMPercentage=75)
+    mem_limit: 768m
 #    ports:
 #      - "8082:8082"
     # import config-server "optional" : sans attendre qu'il soit healthy, le service démarre sans sa config
@@ -471,8 +489,10 @@ services:
       - ./loki/prometheus.yml:/etc/prometheus/prometheus.yml
     ports:
       - "9090:9090"
+    # ms_network : scrape des services dockerisés (product:8081…, ports non publiés) ; loki : datasource Grafana
     networks:
       - loki
+      - ms_network
 
 
   zipkin:

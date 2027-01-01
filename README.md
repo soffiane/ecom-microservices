@@ -40,7 +40,7 @@ Backend e-commerce découpé en microservices Spring Boot : catalogue produits, 
 
 Chaque module est un **projet Maven indépendant** avec son propre `mvnw` (pas de POM parent).
 
-**Stack** : Java 21, Spring Boot 4.1.2, Spring Cloud 2025.1.4 (Config, Bus/RabbitMQ, Netflix Eureka, LoadBalancer, Stream/Kafka, Function), Spring Security, Spring Data JPA / MongoDB, Flyway, springdoc-openapi, Micrometer (Prometheus + Tracing Brave/Zipkin), Lombok, Jackson 3, JUnit 5, Mockito, Testcontainers.
+**Stack** : Java 21, Spring Boot 4.2.0, Spring Cloud 2026.0.0 (tous les modules ; Config, Bus/RabbitMQ, Netflix Eureka, LoadBalancer, Stream/Kafka, Function), Spring Security, Spring Data JPA / MongoDB, Flyway, springdoc-openapi, Micrometer (Prometheus + Tracing Brave/Zipkin), Lombok, Jackson 3, JUnit 5, Mockito, Testcontainers.
 
 ## Démarrage
 
@@ -188,7 +188,7 @@ Un **point d'entrée unique** placé devant les microservices. Le client ne conn
 | Routage des requêtes | ✅ routes par chemin vers product, user, order et Eureka |
 | Load balancing | ✅ `lb://<SERVICE>` : instances résolues via Eureka |
 | Transformation requête/réponse | ✅ réécriture de chemin (`RewritePath`, `SetPath`) |
-| Circuit breaker | ✅ routes product, user, order et `/eureka/main` : `gatewayBreaker`, fallback 503 (`FallbackController`) |
+| Circuit breaker | ✅ routes product, user, order et `/eureka/main` : un breaker par service (`productBreaker`, `userBreaker`, `orderBreaker`, `eurekaBreaker`), fallback 503 (`FallbackController`) |
 | Traces distribuées | ✅ via Zipkin, échantillonnage à 100 % |
 | Authentification / autorisation | ✅ JWT Keycloak validé et rôles vérifiés par route (`SecurityConfig`, voir [Sécurité avec Keycloak](#sécurité-avec-keycloak)) |
 | Rate limiting | ✅ route product : `RequestRateLimiter` + `RedisRateLimiter` (1 requête/s), Redis requis (voir Tolérance aux pannes) |
@@ -208,7 +208,7 @@ Les **filtres** interceptent les requêtes entrantes et les réponses :
 ## Comparaison entre configuration yml et code java
 ![Routes de l'API gateway : configuration YAML ou code Java](images/api%20gateway%20routes%20yaml%20vs%20java%20code%20config.png)
 ### Mise en place dans ce projet
-- Module `gateway/` : Spring Cloud Gateway **server WebFlux** (réactif, Netty) sur le port **8080**. Spring Boot 4.2.0, contre 4.1.2 pour les autres modules.
+- Module `gateway/` : Spring Cloud Gateway **server WebFlux** (réactif, Netty) sur le port **8080**. Spring Boot 4.2.0, comme les autres modules.
 - **Configuration dans le config-server** (`config-server/src/main/resources/config/gateway.yml`), plus pratique : le `application.yaml` local ne contient que le nom et `spring.config.import`. Pour voir la configuration servie : http://localhost:8888/gateway/default.
 - La gateway s'enregistre dans **Eureka** comme les autres services.
 - **Eureka accessible sur 8080** grâce à deux routes vers `http://localhost:8761` :
@@ -225,9 +225,9 @@ Les **filtres** interceptent les requêtes entrantes et les réponses :
 
   Exemple : `GET http://localhost:8080/products/12` → `GET /api/v1/products/12` sur une instance de product-service. Les chemins `/api/v1/...` ne sont pas routés par la gateway.
 - **Traces** : la gateway est échantillonnée à 100 %, car sa décision d'échantillonnage est propagée aux services. La propagation de la trace vers les services nécessite `spring-boot-starter-actuator` dans la gateway.
-- **Circuit breaker** sur les routes product, user, order et `/eureka/main` (`gatewayBreaker`, Resilience4j réactif, réglages dans `gateway.yml`) : si le service ne répond pas (connexion refusée, délai dépassé) ou si le circuit est ouvert, la requête est redirigée vers `/<service>/fallback` (`FallbackController`), qui renvoie **503** « Order service is down. Please try again later. » (ou Product, User, Eureka). Une réponse 5xx du service n'est pas interceptée : le 503 d'order est transmis tel quel.
+- **Circuit breaker** sur les routes product, user, order et `/eureka/main` (un breaker par service : `productBreaker`, `userBreaker`, `orderBreaker`, `eurekaBreaker` ; Resilience4j réactif, réglages communs dans `resilience4j.circuitbreaker.configs.default` de `gateway.yml`. Avant : un seul `gatewayBreaker` partagé, product en panne ouvrait aussi le circuit de `/users` et `/cart`) : si le service ne répond pas (connexion refusée, délai dépassé) ou si le circuit est ouvert, la requête est redirigée vers `/<service>/fallback` (`FallbackController`), qui renvoie **503** « Order service is down. Please try again later. » (ou Product, User, Eureka). Une réponse 5xx du service n'est pas interceptée : le 503 d'order est transmis tel quel.
   - Le fallback accepte **toutes les méthodes** (`@RequestMapping`) : `forward:` conserve la méthode d'origine, et un `@GetMapping` répondait **405** à un `POST /cart`. Couvert par `FallbackControllerTest`.
-  - **Retry** sur la route product : 3 nouvelles tentatives (GET et POST) en cas de connexion refusée, de délai dépassé ou de réponse 5xx. **L'ordre des filtres compte** : ils s'exécutent dans l'ordre de déclaration et chacun enveloppe les suivants. Sur la route product : rate limiter, circuit breaker, retry, réécriture. `.circuitBreaker(...)` doit être déclaré **avant** `.retry(...)`. Dans l'ordre inverse, le circuit breaker attrape le premier échec et renvoie le fallback sans aucun retry. Dans le bon ordre : 4 tentatives, puis un seul échec compté par le circuit breaker et le fallback 503. Couvert par `GatewayConfigTest`.
+  - **Retry** sur la route product : 3 nouvelles tentatives (**GET seulement** ; avant : GET et POST, un POST arrivé au service mais dont la réponse était perdue pouvait créer un doublon) en cas de connexion refusée, de délai dépassé ou de réponse 5xx. **L'ordre des filtres compte** : ils s'exécutent dans l'ordre de déclaration et chacun enveloppe les suivants. Sur la route product : rate limiter, circuit breaker, retry, réécriture. `.circuitBreaker(...)` doit être déclaré **avant** `.retry(...)`. Dans l'ordre inverse, le circuit breaker attrape le premier échec et renvoie le fallback sans aucun retry. Dans le bon ordre : 4 tentatives, puis un seul échec compté par le circuit breaker et le fallback 503. Couvert par `GatewayConfigTest`.
   - **Rate limiter** sur la route product, déclaré **en premier** : un seul jeton par requête client. Placé après le retry, chaque tentative consommerait un jeton et, product en panne, la 2e tentative recevrait 429 au lieu du fallback 503. La clé est l'IP du client (`getHostString()`, sans résolution DNS inverse qui bloquerait le thread Netty) ; sans adresse, pas de clé et la requête est refusée (403).
   - Limites : une seule instance de circuit breaker pour toutes les routes (product en panne peut ouvrir le circuit et couper aussi `/cart` ou `/users`) ; délai maximal par défaut d'1 s par requête, retries compris ; un retry sur `POST` peut créer un doublon si la requête est arrivée mais que la réponse s'est perdue.
 - **Tests** : `GatewayConfigTest` charge les routes Java de `GatewayConfig` (sans config-server ni Eureka) et fait passer chaque requête par la chaîne de filtres de sa route. Il vérifie, pour chaque chemin public, la route choisie et le chemin transmis, que les chemins `/api/v1/...` ne sont pas routés, que la route product répond **429** quand le quota est dépassé, et que product en panne donne 4 tentatives, un seul jeton consommé et le fallback 503 (le `RedisRateLimiter` est simulé : pas besoin de Redis).
@@ -262,7 +262,7 @@ builder.routes()
         .route("product-service", r -> r.path("/products/**")
                 .filters(f -> f
                         .requestRateLimiter(config -> config.setKeyResolver(keyResolver()).setRateLimiter(redisRateLimiter()))
-                        .circuitBreaker(c -> c.setName("gatewayBreaker").setFallbackUri("forward:/products/fallback"))
+                        .circuitBreaker(c -> c.setName("productBreaker").setFallbackUri("forward:/products/fallback"))
                         .retry(retryConfig -> retryConfig.setRetries(3).setMethods(HttpMethod.GET, HttpMethod.POST))
                         .rewritePath("/products(?<segment>/?.*)", "/api/v1/products${segment}"))
                 .uri("lb://PRODUCT-SERVICE"))
@@ -325,9 +325,9 @@ Les tests de charge (rafales de requêtes sur un endpoint limité, par exemple) 
 
 | Mécanisme | Où | Réglages | Comportement |
 |---|---|---|---|
-| Circuit breaker | **gateway** : routes product, user, order et `/eureka/main` | `gatewayBreaker` dans `gateway.yml` : fenêtre de 10 appels, ouverture à 50 % d'échecs à partir de 5 appels, 10 s ouvert, 3 appels d'essai | connexion refusée, délai dépassé (1 s par défaut) ou circuit ouvert → `forward:/<service>/fallback` → **503** (`FallbackController`) |
-| Retry | **gateway** : route product | `.retry(...)` : 3 nouvelles tentatives, GET et POST | sur connexion refusée, délai dépassé ou 5xx ; le circuit breaker est déclaré avant le retry et ne compte donc qu'un échec après les 4 tentatives (voir le chapitre API Gateway) |
-| Rate limiter | **gateway** : route product | `RequestRateLimiter` + `RedisRateLimiter(1, 1, 1)` : 1 requête par seconde, rafale de 1, clé = IP du client (`KeyResolver`) ; premier filtre de la route | requête refusée → **429 Too Many Requests** ; compteurs stockés dans **Redis** |
+| Circuit breaker | **gateway** : routes product, user, order et `/eureka/main` | un breaker par service, réglages `configs.default` dans `gateway.yml` : fenêtre de 10 appels, ouverture à 50 % d'échecs à partir de 5 appels, 10 s ouvert, 3 appels d'essai | connexion refusée, délai dépassé (1 s par défaut) ou circuit ouvert → `forward:/<service>/fallback` → **503** (`FallbackController`) |
+| Retry | **gateway** : route product | `.retry(...)` : 3 nouvelles tentatives, GET seulement | sur connexion refusée, délai dépassé ou 5xx ; le circuit breaker est déclaré avant le retry et ne compte donc qu'un échec après les 4 tentatives (voir le chapitre API Gateway) |
+| Rate limiter | **gateway** : route product | `RequestRateLimiter` + `RedisRateLimiter(1, 1, 1)` : 1 requête par seconde, rafale de 1, clé = utilisateur du JWT (`user:<sub>`) si la requête est authentifiée, sinon IP du client (`KeyResolver`) ; premier filtre de la route | requête refusée → **429 Too Many Requests** ; compteurs stockés dans **Redis** |
 | Circuit breaker | **order** : `CartServiceImpl.addToCart` | `productService` dans `order-service.yml` (mêmes valeurs que la gateway) | `@CircuitBreaker` **sans fallback**, enveloppé par le retry ci-dessous ; circuit ouvert → `CallNotPermittedException` → fallback du retry → **503** immédiat, sans appel distant. Les erreurs métier sont ignorées (`ignoreExceptions`) : quelques 404 ne peuvent pas ouvrir le circuit pour tout le monde. État non visible dans `/actuator/health` (resilience4j 2.3.0 incompatible avec l'API health de Boot 4) |
 | Retry | **order** : `CartServiceImpl.addToCart` | `@Retry(name = "retryBreaker", fallbackMethod = "addToCartFallback")` : `maxAttempts: 3`, `waitDuration: 1s`, `retryExceptions: ResourceAccessException` | erreur réseau : 3 tentatives espacées d'1 s, puis fallback → **503** ; erreur métier : un seul appel, 404/400 ; chaque tentative est loguée (« Adding product … to cart of user … ») |
 | Rate limiter | **order** : `GET /message` (`MessageController`) | `@RateLimiter(name = "rateLimiter")` : `limitForPeriod: 1`, `limitRefreshPeriod: 4s`, `timeoutDuration: 0s` | 1 appel autorisé toutes les 4 s, les suivants refusés immédiatement ; le fallback (typé `RequestNotPermitted`) répond **429** « Service indisponible : RateLimiter 'rateLimiter' does not permit further calls » |
@@ -401,7 +401,7 @@ Ajout d'un **service de notification** qui consomme les événements de commande
 
 **DTO de communication** : les services échangent des DTO, jamais leurs entités JPA. `OrderCreatedEvent` (`orderId`, `userId`, `status`, `items`, `totalAmount`, `createdAt`) et `OrderItemDTO` (`id`, `productId`, `quantity`, `price` unitaire, `subTotal`) sont **dupliqués** dans `order/dto` et `notification/dto` (pas de bibliothèque partagée) : chaque service reste indépendant, mais un champ renommé d'un côté arrive vide de l'autre. Les faire évoluer ensemble, en ajoutant des champs plutôt qu'en les renommant.
 
-Le service **notification** (`notification/`, port **8086**, Spring Boot 4.2.0, `spring-boot-starter-rabbitmq`) est autonome : sa configuration est dans son propre `application.yaml` (pas de config-server, pas d'Eureka, pas d'API HTTP). Lancement : `cd notification && ./mvnw spring-boot:run`.
+Le service **notification** (`notification/`, port **8086**, Spring Boot 4.2.0, `spring-cloud-stream` + binder Kafka ; `spring-boot-starter-rabbitmq` de l'époque RabbitMQ est commenté dans le pom) est autonome : sa configuration est dans son propre `application.yaml` (pas de config-server, pas d'Eureka, pas d'API HTTP). Lancement : `cd notification && ./mvnw spring-boot:run`.
 
 **Points d'attention**
 - **Clé de routage exacte** : un message dont la clé ne correspond à aucun binding est jeté sans erreur (une clé `.order.key` faisait disparaître tous les événements). Pas de `mandatory` ni de *publisher confirms* : order ne sait pas si le message a été routé.
@@ -576,6 +576,7 @@ Spring Cloud Stream relie ces fonctions à un broker :
 - **Topic** : `order.exchange.new` (nom hérité de l'exchange RabbitMQ) est créé automatiquement par le binder au premier usage (`autoCreateTopics`, activé par défaut).
 - **Groupe nommé** (`notification-group`) : les offsets sont mémorisés, donc les commandes passées pendant que notification est arrêté sont lues à son redémarrage ; plusieurs instances de notification se partagent les partitions (chaque événement traité une fois). Sans `group`, Stream utilise un groupe anonyme qui ne lit que les nouveaux messages.
 - **Destination identique** des deux côtés : un nom différent ne provoque pas d'erreur, les messages partent simplement dans un autre topic.
+- **Messages en échec** (JSON illisible, exception du consumer) : 3 tentatives (`consumer.max-attempts`), puis envoi dans le topic **`order.exchange.new.dlq`** (`enableDlq`, `dlqName` dans `notification/application.yaml`) au lieu d'un rejeu sans fin. Test : kafka-ui → topic `order.exchange.new` → Produce message `pas du json` → le message apparaît dans `order.exchange.new.dlq`. Pas d'idempotence côté consommateur (il ne fait que journaliser).
 - Les **DTO** restent dupliqués dans `order/dto` et `notification/dto` (voir [Communication asynchrone](#communication-asynchrone-rabbitmq)).
 - **Tests** : dans order, `StreamBridge` est mocké (`@MockitoBean` dans les tests Spring, `@Mock` dans `OrderServiceTest`, qui vérifie le nom du binding et chaque champ de l'`OrderCreatedEvent`). Aucun test ne passe par un vrai Kafka.
 
@@ -681,7 +682,7 @@ En général, on branche Keycloak sur la **gateway**, qui fait toutes les vérif
 ```
 
 ### Keycloak en local
-Le service `keycloak` du `docker-compose.yaml` racine (image `quay.io/keycloak/keycloak`, mode `start-dev`) écoute sur **http://localhost:8088**. Le compte administrateur initial du realm `master` est défini dans le `docker-compose.yaml` (`KC_BOOTSTRAP_ADMIN_*`, valeurs de développement uniquement). La base de `start-dev` (realms, utilisateurs) est gardée dans le volume `keycloak_data` : elle survit à `docker compose up --force-recreate`, pas à `docker compose down -v`.
+Le service `keycloak` du `docker-compose.yaml` racine (image `quay.io/keycloak/keycloak`, mode `start-dev`) écoute sur **http://localhost:8088**. Le compte administrateur initial du realm `master` est lu dans le `.env` racine (`KC_BOOTSTRAP_ADMIN_USERNAME`, `KC_BOOTSTRAP_ADMIN_PASSWORD`, défaut de développement `admin`/`admin` si absents ; avant : écrit en clair dans le compose). Il n'est créé qu'au premier démarrage, volume vide : ensuite, changer le mot de passe dans la console (realm `master` → Users → admin → Credentials). La base de `start-dev` (realms, utilisateurs) est gardée dans le volume `keycloak_data` : elle survit à `docker compose up --force-recreate`, pas à `docker compose down -v`.
 
 ### Configuration du realm `ecom-app`
 Tout se fait dans la console d'administration (http://localhost:8088, realm `ecom-app`).
@@ -818,12 +819,12 @@ Pour réimporter : *Realm settings* → *Action* → **Partial import** sur un r
 | Outil | URL | Rôle |
 |---|---|---|
 | Grafana | http://localhost:3000 | Tableaux de bord (accès anonyme admin) |
-| Prometheus | http://localhost:9090 | Métriques (`/actuator/prometheus` de product, user et order, toutes les 3 s, sur `host.docker.internal:8081-8083`) : ne fonctionne qu'avec les services lancés hors Docker, leurs ports n'étant pas publiés dans Docker |
+| Prometheus | http://localhost:9090 | Métriques (`/actuator/prometheus` de product, user et order, toutes les 3 s, sur `host.docker.internal:8081-8083` pour les services lancés depuis l'IDE et `product:8081`, `user:8082`, `order:8083` pour les conteneurs, Prometheus étant aussi sur `ms_network`) : la cible qui ne tourne pas apparaît DOWN dans Status > Targets |
 | Loki (gateway) | http://localhost:3100 | Logs, stockage `filesystem` (volume `loki-data`) |
 | Alloy | http://localhost:12345 | Collecte des logs (fichiers `logs/*.log` + conteneurs Docker) → Loki (tenant `tenant1`) |
 | Zipkin | http://localhost:9411 | Traces distribuées |
 
-- **Logs** : product, user et order écrivent `logs/<nom applicatif>.log` (relatif au répertoire de lancement) avec rotation par taille et par date (le motif d'archive doit contenir `%i`). Dans Docker, Alloy lit aussi la sortie des conteneurs par le socket Docker.
+- **Logs** : product, user et order écrivent `logs/<nom applicatif>.log` (relatif au répertoire de lancement) avec rotation par taille et par date (le motif d'archive doit contenir `%i`). Dans Docker, pas de fichier : les services écrivent des **logs JSON** (format ECS, avec `traceId`/`spanId`) sur la sortie standard (`logging.structured.format.console: ecs` dans les `*-docker.yml` et `notification/application-docker.yaml`), lus par Alloy par le socket Docker. Avant : fichier `logs/` dans le conteneur, monté nulle part et perdu à chaque recréation.
 ![Logging : SLF4J, Logback et sortie des logs](images/img.png)
 - **Grafana** : datasources Loki, Prometheus et Zipkin provisionnées depuis `loki/datasources/datasources.yml` (uid fixes `prometheus` et `zipkin`). Les dashboards sont importés depuis l'interface et conservés dans le volume `grafana-data`. Pour un dashboard grafana.com (ex. 4701 « JVM (Micrometer) »), remplacer `${DS_PROMETHEUS}` par `prometheus` dans le JSON Model si l'import ne demande pas la datasource.
 - **Traces** : échantillonnage à 100 % dans les quatre applications (gateway, product, user, order ; notification n'est pas tracé), envoi vers Zipkin (`http://localhost:9411/api/v2/spans` par défaut, `http://zipkin:9411/...` en profil `docker`). La gateway doit elle aussi être à 100 % : sa décision d'échantillonnage est propagée aux services en aval (avec le défaut de 10 %, 9 requêtes sur 10 passées par la gateway ne seraient tracées nulle part). Dans Zipkin, filtrer par service ou par nom de span.
@@ -1102,11 +1103,12 @@ cd <module> && ./mvnw test                     # unitaires + intégration (Docke
 12. **Kafka, Spring Cloud Function et Spring Cloud Stream** : l'événement de commande passe par Kafka (conteneur KRaft + kafka-ui) ; order publie avec `StreamBridge`, notification consomme avec un `Consumer<OrderCreatedEvent>` ; code RabbitMQ commenté.
 13. **Sécurité avec Keycloak** : la gateway valide les JWT et vérifie les rôles client de `oauth2-pkce` par route ; inscription publique ; user-service vérifie aussi le token et crée chaque utilisateur dans Keycloak via l'API d'administration (rôle `USER`, compensation en cas d'échec) ; order transmet le token à user-service.
 14. **Dockerisation** : images construites par Dockerfile, puis Cloud Native Buildpacks (health-checker pour les healthchecks), puis Jib (méthode active, images `soffiane/<module>`) ; configuration `*-docker.yml` par nom de service, correction de la clé Zipkin pour Boot 4, ports des services commentés (accès par la gateway).
+15. **Bonnes pratiques de production** (audit, voir [TODO](#todo--bonnes-pratiques-microservices-restant-à-mettre-en-place)) : actuator restreint (plus de `shutdown` ni de `"*"`), probes et healthchecks, Flyway pour product, timeouts d'order ; puis un circuit breaker par service dans la gateway, retry limité aux GET, quota par utilisateur, DLQ Kafka, conteneurs non root avec limites mémoire, logs JSON dans Docker, Prometheus sur les conteneurs, échantillonnage des traces paramétrable, versions alignées (Boot 4.2.0, Cloud 2026.0.0).
 
 ## À venir / points ouverts
 - Sécurité : product et order restent en `permitAll` : dans Docker leurs ports ne sont pas publiés (accès uniquement par la gateway), mais hors Docker (`spring-boot:run`) ils restent joignables directement sans token ; les endpoints actuator exposés (`health` avec détails, `info`, `prometheus`) restent publics sur product, user et order ; un compte inscrit reçoit `USER` et peut donc lister et modifier tous les utilisateurs ; pas d'export du realm versionné dans le dépôt.
 - Résilience des appels inter-services : timeouts, étendre le circuit breaker aux autres appels distants (lecture du panier, commande), un breaker par service distant dans order et dans la gateway.
-- Observabilité dans Docker : Prometheus scrute `host.docker.internal:8081-8083`, injoignable quand les services tournent dans Docker sans ports publiés (il faudrait mettre Prometheus sur `ms_network` et viser `product:8081`…) ; notification n'envoie pas de traces.
+- Observabilité : notification n'envoie ni traces ni métriques (pas d'actuator).
 - Le contrôle de stock à l'ajout au panier ne tient pas compte de la quantité déjà dans le panier.
 
 ## Annexe : réduire le disque virtuel de Docker Desktop (Windows / WSL2)
@@ -1144,52 +1146,49 @@ docker volume ls -q | Select-String '^pack-cache' | ForEach-Object { docker volu
 
 ## TODO : bonnes pratiques microservices restant à mettre en place
 
-Issu d'un audit de l'architecture (décembre 2026), en vue d'un passage en production par un pipeline CI/CD. Déjà corrigé et retiré de la liste : endpoint `shutdown` et exposition `"*"` d'actuator, Flyway pour product, timeouts des appels order → product/user, probes et healthchecks des services.
+Issu d'un audit de l'architecture (décembre 2026), en vue d'un passage en production par un pipeline CI/CD.
 
-### 1. Bloquant avant la production
+### Déjà corrigé
 
-| # | Manque | Constaté | Recommandation |
-|---|---|---|---|
-| 1 | **Actuator encore trop ouvert** | `health` avec `show-details: always`, `info` et `prometheus` sont publics sur product, user et order (`permitAll`) | Port de gestion séparé et non publié (`management.server.port`), `show-details: when-authorized` |
-| 2 | **config-server et Eureka sans authentification** | Aucune dépendance Spring Security : le config-server sert toute la configuration à quiconque appelle `:8888/<app>/<profil>` | Authentification (basique ou mTLS) ou réseau interne uniquement ; chiffrement `{cipher}` (bloc `encrypt:` commenté) ou gestionnaire de secrets (Vault, AWS Secrets Manager…) |
-| 3 | **Secrets** | Compte admin Keycloak `admin/admin` en clair dans le compose, mode `start-dev` (base H2) | Keycloak en `start` avec PostgreSQL et HTTPS ; secrets injectés par le pipeline, jamais dans le dépôt ni dans les images |
-| 4 | **product et order font confiance au réseau** | `permitAll` partout | Défense en profondeur (zero trust) : chaque service valide aussi le JWT, comme user |
-| 5 | **Pas de pipeline CI/CD** | Ni `.github/workflows`, ni Jenkinsfile, ni `.gitlab-ci.yml` | Par module modifié : `mvnw verify` (tests + JaCoCo), analyse statique (Sonar), scan des dépendances et des images (OWASP Dependency-Check, Trivy), `jib:build` avec un tag immuable, déploiement |
-| 6 | **Versionnement des images** | Images en `latest`, poms en `0.0.1-SNAPSHOT` | Tag = SHA du commit ou version (`<to><tags>` de Jib ou `-Djib.to.tags=`) ; ne jamais déployer `latest` |
+Premier lot (décembre 2026) : endpoint `shutdown` et exposition `"*"` d'actuator, Flyway pour product, timeouts des appels order → product/user, probes et healthchecks des services (voir « Actuator et healthchecks »).
 
-### 2. Fiabilité et cohérence des données
+Second lot (janvier 2027), anciens réglages conservés en commentaire :
 
-| # | Manque | Constaté | Recommandation |
-|---|---|---|---|
-| 7 | **Événement de commande perdu ou fantôme** | Envoi dans la transaction, avant le commit, sans outbox ; Kafka en panne = requête bloquée 60 s | *Transactional outbox* (événement écrit en base dans la même transaction, publié par un relais : Debezium ou job planifié) |
-| 8 | **Pas de DLQ ni d'idempotence côté consommateur** | Un message en erreur est rejoué en boucle ; un doublon est traité deux fois | DLQ Kafka (`enableDlq` du binder), retries bornés, consommateur idempotent (`orderId` déjà traité) |
-| 9 | **Stock non réservé** | `addToCart` vérifie le stock sans le décrémenter ; pas de `@Version` dans product : deux commandes simultanées peuvent vendre le dernier article | Réservation du stock avec verrouillage optimiste (`@Version`) ; à terme une **Saga** pour la commande (réserver, payer, confirmer ou compenser) |
-| 10 | **Circuit breaker partiel** | Seul `addToCart` est protégé dans order ; un seul breaker partagé par toutes les routes de la gateway | Circuit breaker sur tous les appels distants, un breaker par service distant |
-| 11 | **Base PostgreSQL partagée** | order dans le schéma `order_service` ; product probablement sur le même serveur (à vérifier dans les `.env`) | *Database per service* : au minimum des comptes distincts limités à leur schéma |
-| 12 | **Idempotence des `POST`** | La gateway rejoue les `POST` de la route product : doublons possibles | Ne pas rejouer les `POST`, ou clé d'idempotence (`Idempotency-Key`) |
-| 13 | **Pas de pagination** | `GET /products`, `GET /users` renvoient tout | `Pageable` avec une taille maximale |
-
-### 3. Exploitation
-
-| # | Manque | Recommandation |
+| Point | Changement | Comment vérifier |
 |---|---|---|
-| 14 | **Ressources** : aucune limite CPU/mémoire dans le compose, aucun `jvmFlags` Jib | Limites par conteneur, `-XX:MaxRAMPercentage=75` dans `<container><jvmFlags>` |
-| 15 | **Images exécutées en root** (base Temurin + Jib, sans `<container><user>` ; les Dockerfiles passaient en non-root) | `<container><user>1000</user></container>`, logs sur stdout ou répertoire inscriptible |
-| 16 | **Logs** : fichiers locaux, format texte | Logs JSON sur stdout (`logging.structured.format.console: ecs`) avec le traceId |
-| 17 | **Monitoring dans Docker** : Prometheus ne joint pas les services (ports non publiés), notification sans traces, sans métriques ni healthcheck (pas d'actuator) | Prometheus sur `ms_network` ou découverte par Eureka (`eureka_sd_configs`) ; actuator dans notification ; alertes (Alertmanager) sur 5xx, latence, circuits ouverts |
-| 18 | **Échantillonnage des traces à 100 %** | Garder en local, quelques % en production (variable par environnement) |
-| 19 | **Composants uniques** : un Eureka, un config-server, Kafka mono-nœud | En production : au moins 2 instances (ou équivalents de la plateforme, ex. Kubernetes Services/ConfigMaps), Kafka 3 brokers avec réplication |
+| Détails de santé publics | order : `show-details: when-authorized` (actuator y est en `permitAll`) | `curl localhost:8083/actuator/health` (order lancé depuis l'IDE) → `{"status":"UP"}` sans `components` |
+| Mot de passe Keycloak en clair | `KC_BOOTSTRAP_ADMIN_USERNAME/PASSWORD` lus dans le `.env` racine (défaut de dev `admin`) | Ajouter les deux variables au `.env` ; elles ne servent qu'au premier démarrage (volume `keycloak_data` vide). Sur le volume existant, changer le mot de passe dans la console (realm master → Users → admin → Credentials) |
+| Pas de DLQ côté notification | 3 tentatives puis topic `order.exchange.new.dlq` (`enableDlq`) | kafka-ui (http://localhost:8087) → topic `order.exchange.new` → Produce message : `pas du json`. Les logs de notification montrent 3 échecs, puis le message apparaît dans `order.exchange.new.dlq` |
+| Un breaker partagé par toutes les routes | un breaker par service (`productBreaker`, `userBreaker`, `orderBreaker`, `eurekaBreaker`, réglages `configs.default`) | `GatewayConfigTest.productRoute_shouldUseOneTokenPerClientRequestAndFallBackWhenServiceIsDown`. À la main : `docker stop product`, 6 `GET /products` avec token (503), puis `GET /users` avec token → réponse normale, pas le fallback |
+| `POST` rejoués par la gateway | retry de la route product limité à GET | `GatewayConfigTest.productRoute_shouldNotRetryPostWhenServiceIsDown` (1 seule tentative) |
+| Rate limiting par IP | clé = `user:<sub du JWT>` si authentifié, sinon IP | `GatewayConfigTest.keyResolver_shouldUseAuthenticatedUserBeforeClientIp`. À la main : deux comptes, `GET /products` en rafale depuis la même machine → chacun a son propre quota (429 indépendants) ; clés visibles dans Redis : `docker exec shop-redis redis-cli --scan --pattern 'request_rate_limiter*'` |
+| Ressources non bornées | `mem_limit: 768m` sur les 7 services, `-XX:MaxRAMPercentage=75` dans les images | `docker stats --no-stream` (colonne LIMIT = 768MiB) ; `docker exec product sh -c 'cat /proc/1/cmdline \| tr "\0" " "'` contient `MaxRAMPercentage=75` |
+| Images exécutées en root | `<container><user>1000</user>` dans les 7 poms Jib | `docker exec product id -u` → `1000` |
+| Logs texte dans un fichier du conteneur | logs JSON ECS sur stdout dans Docker (`logging.structured.format.console: ecs`, `logging.file.name: ""`) | `docker logs product \| tail -1` → une ligne JSON avec `@timestamp`, `log.level`, `traceId` ; Grafana → Explore → Loki : les lignes des conteneurs sont en JSON (filtre `\| json`) |
+| Prometheus aveugle dans Docker | Prometheus aussi sur `ms_network`, cibles `product:8081`, `user:8082`, `order:8083` | http://localhost:9090/targets : les cibles des conteneurs sont UP, celles de `host.docker.internal` DOWN tant que rien ne tourne depuis l'IDE |
+| Échantillonnage des traces à 100 % | `probability: ${TRACING_SAMPLING_PROBABILITY:1.0}` dans les 8 fichiers de config | `TRACING_SAMPLING_PROBABILITY=0.1` dans l'environnement d'un service → environ 1 requête sur 10 dans Zipkin |
+| Versions incohérentes | tous les modules en Spring Boot 4.2.0 + Spring Cloud 2026.0.0 (eureka n'est plus sur un SNAPSHOT) | `grep -n "<version>4\.\|spring-cloud.version>" */pom.xml` ; `./mvnw test` dans chaque module |
+| En-têtes de sécurité | déjà ajoutés par défaut par Spring Security sur la gateway | `curl -sI localhost:8080/products` → `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cache-Control: no-cache…` |
 
-### 4. Qualité, contrats et organisation
+### Reste à faire
 
-| # | Manque | Recommandation |
-|---|---|---|
-| 20 | **Pas de tests de contrat** entre order et product/user, ni entre order et notification (DTO dupliqués : un champ renommé passe inaperçu) | Spring Cloud Contract ou Pact ; schéma d'événement versionné (JSON Schema ou Avro + Schema Registry) |
-| 21 | **Pas de test de bout en bout** avec un vrai Kafka ; notification n'a qu'un `contextLoads` | Testcontainers Kafka sur le flux order → notification ; tests de fumée via la gateway après chaque déploiement |
-| 22 | **Versions incohérentes** : gateway et notification en Boot 4.2.0, les autres en 4.1.2 | Aligner (BOM commun), mises à jour automatiques (Renovate, Dependabot) |
-| 23 | **CORS et en-têtes de sécurité** absents de la gateway | CORS limité à l'origine du frontend, en-têtes de sécurité, HTTPS terminé à l'entrée |
-| 24 | **Rate limiting** limité à `/products`, clé = IP | Étendre aux autres routes, clé = utilisateur (`sub` du JWT) quand la requête est authentifiée |
-| 25 | **Realm Keycloak** non versionné | Export du realm dans le dépôt, importé au démarrage (`--import-realm`) |
-| 26 | **Documentation d'API** service par service | Specs OpenAPI agrégées dans la gateway, versionnement de l'API |
-
-Ordre conseillé : avec la mise en place du pipeline, #5, #6, #22, #20 et #21, puis #2, #3 et #15 ; avant la première production, #1, #4, #7 à #10, #14, #16 à #19 ; ensuite, le reste.
+| # | Manque | Pourquoi pas encore | Impact du changement |
+|---|---|---|---|
+| 1 | **Pipeline CI/CD** (tests par module, scans Trivy / OWASP, `jib:build` avec tag = SHA du commit) et **tags d'images immuables** | attend le choix de la plateforme (GitHub Actions conseillé, le dépôt est sur GitHub) | identifiants Docker Hub en secrets du dépôt ; `image:` du compose à paramétrer par tag |
+| 2 | **config-server et Eureka sans authentification** | touche les 7 services (identifiants dans chaque client) | basic auth + identifiants dans les `.env` ; un oubli empêche un service de lire sa config ou de s'enregistrer |
+| 3 | **product et order font confiance au réseau** (`permitAll`) | décision acceptée pour l'instant (accès direct hors Docker) | resource server JWT dans product et order (comme user) ; les appels internes gardent le token (déjà propagé par order) ; tests à adapter |
+| 4 | **Keycloak en mode production** (`start`, PostgreSQL, HTTPS) | nécessite une base et des certificats | nouveau service ou base cloud, export/import du realm (#14) avant la bascule |
+| 5 | **Actuator sur un port de gestion séparé** (`management.server.port`) | change les healthchecks, Prometheus et la sécurité de chaque service | healthchecks du compose et cibles Prometheus sur le nouveau port |
+| 6 | **Transactional outbox** pour l'événement de commande | nouvelle table + relais (job planifié ou Debezium) | l'événement part après le commit ; plus de requête bloquée 60 s si Kafka est en panne |
+| 7 | **Idempotence du consommateur** | notification ne fait que journaliser : rien à dédoublonner tant qu'aucune notification réelle n'est envoyée | à faire avec l'envoi réel (table des `orderId` traités) |
+| 8 | **Réservation du stock** (`@Version` + décrément) puis **Saga** | change le flux métier de la commande | appel product au `placeOrder`, compensation si la commande échoue, 409 en cas de conflit |
+| 9 | **Circuit breaker sur tous les appels d'order** (`getUserCartItems`, `removeFromCart`, `placeOrder`) | `findUser` / `findActiveProduct` sont des appels internes : annotation ignorée, il faut un bean séparé ou le registre | nouveau composant client ; 503 au lieu de 500 quand user-service est en panne |
+| 10 | **Une base par service** (comptes limités à leur schéma) | ressources cloud à créer | nouvelles URL/identifiants dans les `.env` |
+| 11 | **Pagination** de `GET /products` et `GET /users` | change le format de réponse (contrat d'API) | les clients reçoivent une `Page` au lieu d'une liste |
+| 12 | **Haute disponibilité** (2+ instances d'Eureka et du config-server, Kafka 3 brokers) | infrastructure de production (Kubernetes ou équivalent) | en local : mémoire ; en production : réplication Kafka, Eureka en pair |
+| 13 | **Tests de contrat** (order ↔ product/user, order ↔ notification) et **test de bout en bout** Kafka | nouveau outillage (Spring Cloud Contract / Pact, Testcontainers Kafka) | à brancher dans le pipeline (#1) |
+| 14 | **Realm Keycloak versionné** (`kc.sh export --users skip`, `--import-realm`) | l'export peut contenir des secrets de clients : à relire avant de le commiter | environnement recréable depuis le dépôt |
+| 15 | **CORS** sur la gateway | pas encore de frontend (origine inconnue) | à ajouter avec le frontend, limité à son origine |
+| 16 | **Rate limiting sur les autres routes** | le quota actuel (1 req/s) est un exemple de cours, inadapté à `/cart` ou `/orders` | définir des quotas par route |
+| 17 | **Documentation OpenAPI agrégée** dans la gateway | ajout de springdoc WebFlux et de routes `/v3/api-docs` | une seule page Swagger pour les trois services |
+| 18 | **notification observable** (actuator, métriques, traces, healthcheck) | ajoute un serveur web au service | dépendances actuator + web, port 8086 utilisé |
