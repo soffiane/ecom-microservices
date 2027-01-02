@@ -45,8 +45,9 @@ pipeline {
         stage('1. Checkout') {
             steps {
                 checkout scm
-                // commit [skip ci] (déploiement poussé par ce pipeline, docs) : build arrêté et supprimé de l'historique (plugin SCM Skip)
-                scmSkip(deleteBuild: true, skipPattern: '.*\\[skip ci\\].*')
+                // filet de sécurité : normalement le Poll SCM ignore déjà les commits [skip ci] (MessageExclusion du job).
+                // deleteBuild: false, sinon le build supprimé n'enregistre pas le commit vu et le sondage relance en boucle
+                scmSkip(deleteBuild: false, skipPattern: '.*\\[skip ci\\].*')
                 script {
                     env.SHORT_SHA = sh(returnStdout: true, script: 'git rev-parse --short=7 HEAD').trim()
                     // les commits de déploiement poussés par ce pipeline ne le relancent pas (boucle)
