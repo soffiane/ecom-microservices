@@ -23,6 +23,9 @@ spec:
             - containerPort: 8083
           env:
             - { name: SPRING_PROFILES_ACTIVE, value: "docker" }
+            # import obligatoire : sans config-server (ex. remplacé au même moment), le pod s'arrête et redémarre
+            # au lieu de tourner sans sa config (l'import optional: des application*.yaml laissait la gateway en 500)
+            - { name: SPRING_CONFIG_IMPORT, value: "configserver:http://config-server:8888" }
             # le nom du pod n'est pas résolvable par DNS : enregistrement Eureka par IP (gateway et order appellent ces adresses)
             - { name: EUREKA_INSTANCE_PREFER_IP_ADDRESS, value: "true" }
             - name: RABBITMQ_HOST

@@ -1102,7 +1102,7 @@ Choix qui évitent de réécrire la configuration :
 - Les fichiers de configuration sont lus **à leur place** par Kustomize (`configMapGenerator`) : `config-server/src/main/resources/config/` (monté sur `/config` comme dans le compose), `keycloak/ecom-app-realm.json`, `loki/prometheus.yml`, `loki/datasources/`.
 - `enableServiceLinks: false` sur tous les pods : sinon Kubernetes injecte des variables `<SERVICE>_PORT=tcp://…` (`RABBITMQ_PORT`, `KAFKA_PORT`…) qui écrasent ou cassent la configuration.
 - `EUREKA_INSTANCE_PREFER_IP_ADDRESS=true` sur gateway, product, user, order : le nom d'un pod n'est pas résolvable par DNS, un enregistrement par nom donne `UnknownHostException` (500) sur toutes les routes de la gateway.
-- Un `initContainer` attend `config-server` (remplace `depends_on: service_healthy` : avec l'import `optional:`, un service démarré trop tôt tournerait sans sa config).
+- Un `initContainer` attend `config-server`, et gateway, product, user et order ont `SPRING_CONFIG_IMPORT=configserver:http://config-server:8888` (import **obligatoire**) : pendant un déploiement, l'initContainer peut encore voir l'ancien config-server en cours d'arrêt ; avec l'import `optional:` des `application*.yaml`, la gateway démarrait alors sans sa configuration (500 sur toutes les routes, tout en se déclarant prête). Désormais le pod s'arrête et Kubernetes le redémarre.
 
 ### Étape 0 : activer Kubernetes
 Docker Desktop → Settings → Kubernetes → *Enable Kubernetes*. Vérifier : `kubectl config current-context` → `docker-desktop`. Prévoir au moins 12 Go de mémoire pour Docker (cluster complet + outils CI).
