@@ -109,6 +109,13 @@ pipeline {
             steps {
                 withCredentials([string(credentialsId: 'acceptance-password', variable: 'ACCEPTANCE_PASSWORD')]) {
                     // Newman tourne sur le démon Docker de l'hôte : --volumes-from donne accès au workspace de Jenkins
+                    // pods prêts ne veut pas dire routables : la gateway ne voit les nouvelles instances qu'après
+                    // leur enregistrement Eureka et le rafraîchissement de son cache (~30 s) ; sinon 503
+                    sh '''
+                        for svc in product user order; do
+                          timeout 180 sh -c "until curl -sf -o /dev/null http://host.docker.internal:18080/docs/$svc/v3/api-docs; do sleep 5; done"
+                        done
+                    '''
                     sh '''
                         docker run --rm --volumes-from jenkins -w "$WORKSPACE/acceptance" postman/newman:6-alpine \
                           run ecom.postman_collection.json \
