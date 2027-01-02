@@ -89,16 +89,16 @@ patches:
                     valueFrom: { secretKeyRef: { name: ecom-env, key: RABBITMQ_PASSWORD } }
 images:
   - name: soffiane/config-server
-    newTag: bb334ce
+    newTag: 82c5d4c
   - name: soffiane/eureka
-    newTag: bb334ce
+    newTag: 82c5d4c
   - name: soffiane/gateway
-    newTag: bb334ce
+    newTag: 82c5d4c
   - name: soffiane/product
-    newTag: bb334ce
+    newTag: 82c5d4c
   - name: soffiane/user
-    newTag: bb334ce
+    newTag: 82c5d4c
   - name: soffiane/order
-    newTag: bb334ce
+    newTag: 82c5d4c
   - name: soffiane/notification
-    newTag: bb334ce
+    newTag: 82c5d4c
