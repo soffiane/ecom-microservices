@@ -1104,6 +1104,162 @@ Choix qui évitent de réécrire la configuration :
 - `EUREKA_INSTANCE_PREFER_IP_ADDRESS=true` sur gateway, product, user, order : le nom d'un pod n'est pas résolvable par DNS, un enregistrement par nom donne `UnknownHostException` (500) sur toutes les routes de la gateway.
 - Un `initContainer` attend `config-server`, et gateway, product, user et order ont `SPRING_CONFIG_IMPORT=configserver:http://config-server:8888` (import **obligatoire**) : pendant un déploiement, l'initContainer peut encore voir l'ancien config-server en cours d'arrêt ; avec l'import `optional:` des `application*.yaml`, la gateway démarrait alors sans sa configuration (500 sur toutes les routes, tout en se déclarant prête). Désormais le pod s'arrête et Kubernetes le redémarre.
 
+### Comprendre les fichiers (pour débuter)
+
+Cette partie explique, sans prérequis, ce que contient chaque fichier de configuration et comment ils s'enchaînent. Le fil conducteur : **Git est la source de vérité**. Jenkins construit et teste, puis écrit dans Git quelle version déployer ; ArgoCD lit Git et fait en sorte que Kubernetes ressemble exactement à ce qui y est écrit.
+
+#### Kubernetes : le vocabulaire
+Kubernetes fait tourner des conteneurs Docker et les maintient dans l'état décrit par des fichiers YAML appelés **manifests**. On ne lui dit pas « lance ce conteneur » mais « je veux qu'il y ait ceci » : il crée, redémarre ou remplace ce qu'il faut pour y arriver.
+
+| Terme | En clair | Dans ce projet |
+|---|---|---|
+| **Cluster / nœud** | l'ensemble des machines gérées par Kubernetes ; ici une seule, créée par Docker Desktop | contexte `docker-desktop` |
+| **Namespace** | un « dossier » qui isole des ressources ; deux objets de même nom peuvent exister dans deux namespaces | `ecom` (prod), `ecom-test` (test), `argocd` |
+| **Pod** | un ou plusieurs conteneurs lancés ensemble ; c'est l'équivalent d'un conteneur du compose. Jetable : Kubernetes le remplace au besoin (nouvelle IP, nouveau nom) | `product-7ff5bf4f5f-lst6b` |
+| **Deployment** | « je veux N pods de cette image » ; lors d'un changement d'image, il crée les nouveaux pods puis supprime les anciens (*rolling update*) | les 7 services, Redis, Zipkin… |
+| **StatefulSet** | comme un Deployment, mais pour ce qui garde des données : nom stable (`kafka-0`) et disque attaché | Kafka, Keycloak, Loki, Grafana |
+| **Service** | un nom DNS et une adresse stables devant des pods qui changent. `ClusterIP` : joignable seulement dans le cluster ; `LoadBalancer` : publié sur `localhost:<port>` par Docker Desktop | `product:8081` (ClusterIP), gateway `localhost:8080` (LoadBalancer) |
+| **ConfigMap** | des fichiers ou valeurs de configuration montés dans un pod | les `*.yml` du config-server, le realm Keycloak |
+| **Secret** | comme un ConfigMap, pour les mots de passe ; **créé à la main, jamais dans Git** | `ecom-env` (dans chaque namespace) |
+| **PVC** (*PersistentVolumeClaim*) | un disque qui survit au redémarrage du pod ; `emptyDir` au contraire est effacé avec le pod | données Kafka / Keycloak (PVC), bases de test (emptyDir) |
+| **Job** | un pod qui s'exécute une fois jusqu'au bout, puis s'arrête | `keycloak-setup` (comptes de test) |
+| **Sondes** (*probes*) | questions posées régulièrement au conteneur : `startupProbe` « as-tu fini de démarrer ? », `readinessProbe` « peux-tu recevoir du trafic ? », `livenessProbe` « es-tu encore vivant ? » (non → redémarrage) | `/actuator/health/readiness` et `/liveness` de Spring Boot |
+| **initContainer** | un conteneur qui doit se terminer avant que le vrai démarre | `wait-config-server` |
+
+#### Un manifest, ligne par ligne (`deploy/k8s/apps/product.yaml`, raccourci)
+```yaml
+apiVersion: apps/v1
+kind: Deployment                 # « je veux des pods de product »
+metadata:
+  name: product
+spec:
+  selector:
+    matchLabels: { app: product }          # les pods que ce Deployment gère = ceux qui ont l'étiquette app=product
+  template:                                # modèle de chaque pod
+    metadata:
+      labels: { app: product }             # l'étiquette posée sur les pods (le Service s'en sert aussi)
+    spec:
+      enableServiceLinks: false            # pas de variables RABBITMQ_PORT=tcp://… ajoutées par Kubernetes
+      initContainers:                      # attend que config-server réponde avant de démarrer product
+        - name: wait-config-server
+          image: busybox
+          command: [sh, -c, "until wget -q --spider http://config-server:8888/actuator/health; do sleep 3; done"]
+      containers:
+        - name: product
+          image: soffiane/product          # le tag (46acfd1…) est ajouté par kustomization.yaml, voir plus bas
+          ports:
+            - containerPort: 8081
+          env:                             # variables d'environnement, comme environment: dans le compose
+            - { name: SPRING_PROFILES_ACTIVE, value: "docker" }   # réutilise product-service-docker.yml
+            - { name: SPRING_CONFIG_IMPORT, value: "configserver:http://config-server:8888" }  # config obligatoire
+            - { name: EUREKA_INSTANCE_PREFER_IP_ADDRESS, value: "true" }   # s'enregistrer dans Eureka par IP
+            - name: POSTGRES_URL                                  # valeur lue dans le Secret ecom-env,
+              valueFrom: { secretKeyRef: { name: ecom-env, key: POSTGRES_PRODUCT_URL } }   # clé POSTGRES_PRODUCT_URL
+          resources:
+            limits: { memory: 768Mi }      # au-delà, Kubernetes tue le conteneur (OOM) et le relance
+          readinessProbe:                  # tant que ça ne répond pas 200, aucun trafic n'est envoyé au pod
+            httpGet: { path: /actuator/health/readiness, port: 8081 }
+---                                        # deuxième objet dans le même fichier
+apiVersion: v1
+kind: Service                              # le nom « product » joignable par les autres pods
+metadata:
+  name: product
+spec:
+  type: ClusterIP                          # interne au cluster (pas publié sur localhost)
+  selector: { app: product }               # envoie le trafic aux pods étiquetés app=product
+  ports:
+    - { port: 8081 }
+```
+Le même schéma se répète pour chaque service ; seuls le nom, le port et les variables changent. Comparer avec la section `product:` du `docker-compose.yaml` racine est le meilleur moyen de lire ces fichiers : `image`, `environment`, `ports`, `healthcheck`, `depends_on` et `mem_limit` y ont chacun leur équivalent.
+
+#### Kustomize : assembler les manifests (`kustomization.yaml`)
+Kustomize est intégré à `kubectl` et à ArgoCD. Un dossier qui contient un `kustomization.yaml` devient un ensemble qu'on applique d'un coup (`kubectl kustomize <dossier> | kubectl apply -f -`).
+
+| Champ | Rôle | Exemple |
+|---|---|---|
+| `namespace` | range tous les objets dans ce namespace | `ecom`, `ecom-test` |
+| `resources` | la liste des manifests à inclure | `product.yaml`, `../infra/kafka.yaml` |
+| `configMapGenerator` | fabrique un ConfigMap à partir de fichiers du dépôt ; son nom reçoit un suffixe calculé sur le contenu (`config-server-config-6h9m447mbd`), donc modifier un fichier remplace le ConfigMap et **redémarre** les pods qui l'utilisent | les 8 `*.yml` du config-server |
+| `patches` | modifications appliquées par-dessus les manifests, sans les recopier | en test : Services en ClusterIP, gateway sur 18080 |
+| `images` + `newTag` | le tag d'image à utiliser pour chaque image, **la seule ligne que Jenkins modifie** | `soffiane/product` → `46acfd1` |
+
+Les trois dossiers :
+- `deploy/k8s/infra/` : Kafka, Redis, RabbitMQ, Keycloak, observabilité (namespace `ecom`) ;
+- `deploy/k8s/apps/` : les 7 services de prod (namespace `ecom`) ;
+- `deploy/k8s/test/` : **ne recopie rien**, il liste les fichiers de `infra/` et `apps/` et leur applique des patches (ports, Keycloak, RabbitMQ) ; il ajoute PostgreSQL, MongoDB et le job `keycloak-setup`. Modifier `apps/product.yaml` change donc la prod **et** le test.
+
+#### ArgoCD : Git → Kubernetes (`deploy/k8s/argocd/`)
+ArgoCD tourne dans le cluster (namespace `argocd`) et compare en permanence le dépôt GitHub au cluster. Chaque **Application** relie un dossier du dépôt à un namespace :
+
+```yaml
+kind: Application
+metadata:
+  name: ecom-apps                # nom affiché dans l'interface (https://localhost:9443)
+spec:
+  source:
+    repoURL: https://github.com/soffiane/ecom-microservices.git
+    targetRevision: master       # la branche suivie
+    path: deploy/k8s/apps        # le dossier (avec son kustomization.yaml)
+  destination:
+    namespace: ecom              # où déployer
+  syncPolicy:
+    automated:                   # déploie tout seul dès que Git change (vérifie toutes les 3 min)
+      prune: true                # supprime du cluster ce qui a été retiré de Git
+      selfHeal: true             # annule les modifications faites à la main avec kubectl
+```
+- *Synced* = le cluster correspond à Git ; *Healthy* = tous les pods sont prêts.
+- Conséquence de `selfHeal` : **toute modification passe par un commit**. Un `kubectl edit` est annulé en quelques secondes.
+- Les Secrets ne sont pas dans Git : ArgoCD ne les gère pas et ne les supprime jamais.
+- `keycloak-setup.yaml` porte l'annotation `argocd.argoproj.io/hook: PostSync` : ArgoCD relance ce job après chaque synchronisation réussie.
+- Les fichiers `argocd-cm-patch.yaml` et `argocd-rbac-cm-patch.yaml` modifient la configuration d'ArgoCD lui-même (lecture des fichiers hors de `deploy/k8s`, compte `jenkins` limité à `get` et `sync`) ; `argocd-server-lb.yaml` publie son interface sur localhost:9443.
+
+#### Jenkins : le `Jenkinsfile`
+Le `Jenkinsfile` à la racine décrit le pipeline ; Jenkins le relit à chaque build depuis GitHub (le modifier = commit + push).
+
+```groovy
+pipeline {
+    agent any                                  // où exécuter : ici dans le conteneur Jenkins lui-même
+    options { disableConcurrentBuilds() }      // un seul build à la fois
+    triggers { pollSCM('H/2 * * * *') }        // regarde GitHub toutes les 2 minutes
+    stages {
+        stage('3. Tests') {                    // une colonne dans l'interface de Jenkins
+            when { environment name: 'SKIP_CI', value: 'false' }   // stage sauté pour les commits [skip ci]
+            steps { sh 'sh ./mvnw -B verify' } // commandes shell
+            post { always { junit '...' } }    // publié même en cas d'échec
+        }
+    }
+    post { always { emailext(...) } }          // après tous les stages : le mail
+}
+```
+- Un stage en échec arrête le pipeline : les suivants sont marqués *skipped* (c'est ce qui protège la prod si Newman échoue).
+- **Credentials** (Manage Jenkins → Credentials) : les secrets que le pipeline utilise, jamais écrits dans le `Jenkinsfile`. `withCredentials([...]) { ... }` les expose en variables d'environnement le temps d'un bloc, et Jenkins les remplace par `****` dans le journal.
+
+  | ID | Type | Sert à | Créé par |
+  |---|---|---|---|
+  | `dockerhub` | identifiant + jeton | pousser les images (stage 5) | toi |
+  | `github` | identifiant + jeton *fine-grained* (Contents: Read and write) | pousser les commits de déploiement (stages 6 et 8) | toi |
+  | `sonar-token` | texte secret | analyse SonarQube (stage 4) | script |
+  | `argocd-token` | texte secret | attendre ArgoCD (stages 6 et 8) | script |
+  | `acceptance-password` | texte secret | compte Keycloak de Newman (stage 7) | script |
+- Dans un `sh '...'` entre **guillemets simples**, `$DOCKER_PASS` est lu par le shell ; entre guillemets doubles, Groovy l'insérerait lui-même dans la commande (et Jenkins avertit d'une fuite possible).
+- `deploy/cicd/jenkins/init.groovy.d/ecom-setup.groovy` est exécuté à chaque démarrage de Jenkins : il crée le job, déclare SonarQube et Mailpit, et transforme en credentials les fichiers déposés dans `/var/jenkins_home/.secrets/`. C'est pour ça qu'il n'y a presque rien à configurer dans l'interface.
+- `deploy/cicd/jenkins/Dockerfile` : l'image Jenkins officielle + le client Docker + le client ArgoCD + les plugins de `plugins.txt` (Git, Pipeline, JUnit, SonarQube, Email Extension…).
+
+#### SonarQube, Newman, Mailpit
+- **SonarQube** (http://localhost:9000) lit le code et le rapport de couverture JaCoCo, puis applique une **quality gate** (seuils : bugs, vulnérabilités, couverture du nouveau code…). Quand l'analyse est finie, il prévient Jenkins par un **webhook** (`http://jenkins:8080/sonarqube-webhook/`), et `waitForQualityGate` fait échouer le build si la gate est rouge. Un projet par module : `ecom-product`, `ecom-order`…
+- **Newman** exécute en ligne de commande une collection **Postman**. `acceptance/ecom.postman_collection.json` s'ouvre aussi dans Postman (*Import*) : chaque requête a un onglet *Tests* avec ses assertions (`pm.test(...)`), et les valeurs entre `{{…}}` sont des variables (`gateway`, `keycloak`, `token`, `productId`…) remplies par `--env-var` ou par les requêtes précédentes (`pm.collectionVariables.set`).
+- **Mailpit** (http://localhost:8025) est un faux serveur de mail : il accepte tout ce qu'on lui envoie et l'affiche dans une boîte web, sans rien envoyer sur Internet. Pour de vrais mails, il suffit de remplacer `mailpit:1025` par un SMTP réel dans `ecom-setup.groovy`.
+
+#### Commandes utiles
+```bash
+kubectl get pods -n ecom                           # état des pods de prod (-n ecom-test pour le test)
+kubectl logs -n ecom deploy/product -c product     # journaux d'un service (-f pour suivre)
+kubectl describe pod -n ecom <pod>                 # pourquoi un pod ne démarre pas (section Events en bas)
+kubectl get deploy -n ecom product -o jsonpath='{..image}'   # version déployée
+kubectl rollout restart -n ecom deploy/product     # redémarrer un service (ArgoCD ne l'annule pas)
+kubectl get applications -n argocd                 # état des Applications ArgoCD
+```
+
 ### Étape 0 : activer Kubernetes
 Docker Desktop → Settings → Kubernetes → *Enable Kubernetes*. Vérifier : `kubectl config current-context` → `docker-desktop`. Prévoir au moins 12 Go de mémoire pour Docker (cluster complet + outils CI).
 
@@ -1147,11 +1303,39 @@ Sans le webhook, `waitForQualityGate` attend jusqu'au timeout (10 min). Changer 
 | 4. SonarQube | `sonar-maven-plugin:sonar`, projet `ecom-<module>`, puis `waitForQualityGate abortPipeline: true` | quality gate rouge |
 | 5. Image | `jib:build -Djib.to.tags=$SHORT_SHA` : `soffiane/<module>:latest` et `:<sha>` sur Docker Hub. C'est le livrable : Jib part des classes, pas du jar | push refusé (PAT) |
 | 6. Déploiement de test | `newTag: <sha>` dans `deploy/k8s/test/kustomization.yaml`, commit `ci: deploy test <sha> [skip ci]`, push ; `argocd app wait ecom-test --sync --health` | pods pas prêts en 15 min |
-| 7. Tests d'acceptation | Newman (`postman/newman`, lancé par le socket Docker) sur `host.docker.internal:18080`, rapport JUnit publié | une assertion échoue : **la production n'est pas touchée** |
+| 7. Tests d'acceptation | attente que la gateway de test route vers product, user et order (au plus 3 min chacun), puis Newman (`postman/newman`, lancé par le socket Docker) sur `host.docker.internal:18080`, rapport JUnit publié | une assertion échoue : **la production n'est pas touchée** |
 | 8. Déploiement en production | même commit sur `deploy/k8s/apps/kustomization.yaml`, `argocd app wait ecom-apps` | pods pas prêts en 15 min |
 | post | `emailext` vers `dev@ecom.local` : résultat, commit, lien ; journal joint en cas d'échec | — |
 
 Pourquoi pas le plugin Maven Integration, Helm ni Kubernetes Continuous Deploy : le premier sert aux jobs « Maven project » (déconseillés au profit de Pipeline), le dépôt utilise déjà Kustomize (compris nativement par ArgoCD), et le plugin Kubernetes CD est abandonné ; surtout, **ArgoCD déploie les deux environnements**, Jenkins ne fait que promouvoir le tag par des commits. Selenium / Cypress testent une interface web : il n'y en a pas encore, d'où Newman pour l'API.
+
+### Pipeline validé
+Premier build entièrement vert : **n°10** (commit `46acfd1`), environ 7 minutes.
+
+| Stage | Durée |
+|---|---|
+| 1. Checkout | 1 s |
+| 2. Build | 16 s |
+| 3. Tests | 3 min 05 |
+| 4. SonarQube | 1 min 03 |
+| 5. Image | 52 s |
+| 6. Déploiement de test | 29 s |
+| 7. Tests d'acceptation | 37 s (dont l'attente du routage) |
+| 8. Déploiement en production | 30 s |
+
+Résultat : 7 images `soffiane/<module>:46acfd1` sur Docker Hub, commits `ci: deploy test 46acfd1` puis `ci: deploy prod 46acfd1` sur master, `ecom` et `ecom-test` sur ce tag, les trois Applications ArgoCD *Synced* / *Healthy*, mail **SUCCESS** dans Mailpit. Avant lui, les builds n°6 et n°8 ont été arrêtés au stage 7 : les tests d'acceptation ont empêché deux versions défectueuses d'atteindre la production.
+
+### Dépannage du pipeline (problèmes rencontrés)
+| Symptôme | Cause | Correction |
+|---|---|---|
+| stage 5 : `incorrect username or password` sur `auth.docker.io` | credential `dockerhub` avec le mot de passe du compte ou l'e-mail | identifiant Docker Hub + *Personal Access Token* Read & Write |
+| stage 6 : `URL rejected: Bad hostname` au `git push` | la valeur du credential `github` contenait un `@` (mot de passe du compte), écrite dans l'URL | jeton *fine-grained* ; le `Jenkinsfile` passe maintenant les identifiants par un *credential helper*, jamais dans l'URL |
+| stage 6 : `permission denied: projects, get` | le compte ArgoCD `jenkins` ne pouvait pas lire le projet `default` | ligne `projects, get` dans `argocd-rbac-cm-patch.yaml` |
+| stage 7 : 500 sur toutes les routes, pods pourtant prêts | la gateway a démarré pendant le remplacement de config-server et a tourné sans sa configuration (import `optional:`) | `SPRING_CONFIG_IMPORT` obligatoire dans les manifests : le pod redémarre au lieu de tourner mal configuré |
+| stage 7 : 503 juste après le déploiement | la gateway ne voit les nouvelles instances qu'après leur enregistrement Eureka (cache ~30 s) | attente du routage avant Newman |
+| mail d'échec jamais reçu | journal de 54 Mo joint au mail, au-delà des 50 Mo acceptés par Mailpit | journal zippé (`compressLog: true`) |
+| échec sans raison apparente | lire le journal : build → *Console Output*, ou `kubectl describe pod` / `kubectl logs` dans le namespace concerné | — |
+
 
 `[skip ci]` empêche la boucle : ni Jenkins ni GitHub Actions (qui respecte ce marqueur nativement) ne rejouent le commit de déploiement.
 
