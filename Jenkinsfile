@@ -140,7 +140,9 @@ pipeline {
                         to: 'dev@ecom.local',
                         subject: "${currentBuild.currentResult} - ${env.JOB_NAME} #${env.BUILD_NUMBER} (${env.SHORT_SHA})",
                         body: "Résultat : ${currentBuild.currentResult}\nCommit : ${env.SHORT_SHA}\nDétails : ${env.BUILD_URL}",
-                        attachLog: currentBuild.currentResult != 'SUCCESS'
+                        attachLog: currentBuild.currentResult != 'SUCCESS',
+                        // journal zippé : brut, il dépasse la limite de taille de Mailpit (50 Mo) à cause des logs de tests
+                        compressLog: true
                     )
                 }
             }
