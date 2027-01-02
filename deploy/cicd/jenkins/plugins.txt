@@ -5,3 +5,4 @@ junit
 sonar
 email-ext
 pipeline-stage-view
+scmskip
