@@ -1156,7 +1156,7 @@ Le Kubernetes de Docker Desktop utilise les images du Docker local : les images 
 ### Étape 4 : ArgoCD
 ```bash
 kubectl create namespace argocd
-kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+kubectl apply -n argocd --server-side -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml   # --server-side : les CRD dépassent la limite du mode client
 kubectl -n argocd patch configmap argocd-cm --type merge --patch-file deploy/k8s/argocd/argocd-cm-patch.yaml
 kubectl -n argocd rollout restart deploy argocd-repo-server
 kubectl apply -n argocd -f deploy/k8s/argocd/infra.yaml -f deploy/k8s/argocd/apps.yaml
