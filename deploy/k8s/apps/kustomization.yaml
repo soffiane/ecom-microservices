@@ -25,16 +25,16 @@ configMapGenerator:
       - ../../../config-server/src/main/resources/config/user-service-docker.yml
 images:
   - name: soffiane/config-server
-    newTag: "68c3e54"
+    newTag: "ee5edc0"
   - name: soffiane/eureka
-    newTag: "68c3e54"
+    newTag: "ee5edc0"
   - name: soffiane/gateway
-    newTag: "68c3e54"
+    newTag: "ee5edc0"
   - name: soffiane/product
-    newTag: "68c3e54"
+    newTag: "ee5edc0"
   - name: soffiane/user
-    newTag: "68c3e54"
+    newTag: "ee5edc0"
   - name: soffiane/order
-    newTag: "68c3e54"
+    newTag: "ee5edc0"
   - name: soffiane/notification
-    newTag: "68c3e54"
+    newTag: "ee5edc0"
