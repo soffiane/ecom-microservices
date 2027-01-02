@@ -1533,7 +1533,7 @@ Résultat : 7 images `soffiane/<module>:46acfd1` sur Docker Hub, commits `ci: de
 | échec sans raison apparente | lire le journal : build → *Console Output*, ou `kubectl describe pod` / `kubectl logs` dans le namespace concerné | — |
 
 
-`[skip ci]` empêche la boucle : ni Jenkins ni GitHub Actions (qui respecte ce marqueur nativement) ne rejouent le commit de déploiement.
+`[skip ci]` empêche la boucle : le Poll SCM de Jenkins ignore les commits qui contiennent ce marqueur, donc le commit de déploiement ne relance aucun build.
 
 ### Étape 3 : premier déploiement Kubernetes (sans ArgoCD, pour valider)
 ```bash
@@ -1704,7 +1704,7 @@ Troisième lot (janvier 2027) :
 | notification non observable | actuator (`health`, `info`, `prometheus`, probes), serveur web 8086, traces Zipkin, healthcheck compose, cible Prometheus ; observation Kafka (`enable-observation`) dans order et notification | `docker ps` → notification `(healthy)` ; http://localhost:9090/targets → `notification:8086` UP ; après un `POST /orders`, Zipkin → la trace de la commande contient un span `notification` (consommation Kafka) |
 | Pas de documentation d'API agrégée | Swagger UI de la gateway avec les specs des trois services (`/docs/<service>/v3/api-docs`, publiques) | http://localhost:8080/swagger-ui.html → liste déroulante product / user / order ; `GatewayConfigTest.apiDocsRoute_shouldForwardToServiceOpenApiSpec`, `SecurityRulesTest.apiDocumentation_shouldBePublic` |
 | Realm Keycloak non versionné | `keycloak/ecom-app-realm.json` (sans utilisateurs ni clés), importé par `start-dev --import-realm` si le realm n'existe pas | `docker logs keycloak \| grep -i import` → `Realm 'ecom-app' already exists. Import skipped` ; sur un volume vide : `Realm 'ecom-app' imported` |
-| Pas de pipeline | `.github/workflows/ci.yml` : un job par module, `./mvnw -B verify` (tests + Testcontainers) sur chaque push sur master et chaque pull request (sauf changements `*.md` / `images/`) | après le push : onglet **Actions** du dépôt GitHub, 7 jobs verts |
+| Pas de pipeline | pipeline Jenkins (`Jenkinsfile`, 8 stages : build, tests, SonarQube, images, déploiement de test, Newman, prod, mail), voir le chapitre CI/CD. Le workflow GitHub Actions `.github/workflows/ci.yml`, qui refaisait les tests, a été supprimé (non utilisé) | build vert dans Jenkins (localhost:8090) et mail SUCCESS dans Mailpit |
 
 ### Reste à faire
 
