@@ -1250,15 +1250,211 @@ pipeline {
 - **Newman** exécute en ligne de commande une collection **Postman**. `acceptance/ecom.postman_collection.json` s'ouvre aussi dans Postman (*Import*) : chaque requête a un onglet *Tests* avec ses assertions (`pm.test(...)`), et les valeurs entre `{{…}}` sont des variables (`gateway`, `keycloak`, `token`, `productId`…) remplies par `--env-var` ou par les requêtes précédentes (`pm.collectionVariables.set`).
 - **Mailpit** (http://localhost:8025) est un faux serveur de mail : il accepte tout ce qu'on lui envoie et l'affiche dans une boîte web, sans rien envoyer sur Internet. Pour de vrais mails, il suffit de remplacer `mailpit:1025` par un SMTP réel dans `ecom-setup.groovy`.
 
-#### Commandes utiles
+#### Les fichiers un par un
+Seul ce qui diffère du `docker-compose.yaml` racine est détaillé.
+
+**`deploy/cicd/` : les outils CI (Docker Compose)**
+
+| Fichier | Rôle |
+|---|---|
+| `docker-compose.yaml` | 3 conteneurs sur le réseau `cicd` : **Jenkins** (localhost:8090), **SonarQube** (localhost:9000, base H2 intégrée, 3 volumes), **Mailpit** (boîte web localhost:8025, SMTP 1025). Jenkins tourne en `root` avec le socket Docker de la machine (pour lancer Testcontainers et Newman), `TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal`, volume `maven_repo` pour garder les dépendances Maven. |
+| `jenkins/Dockerfile` | image Jenkins officielle (Java 21) + client `docker` + client `argocd` + plugins |
+| `jenkins/plugins.txt` | Pipeline, Git, Credentials Binding, JUnit, SonarQube, Email Extension, Stage View |
+| `jenkins/init.groovy.d/ecom-setup.groovy` | exécuté à chaque démarrage : saute l'assistant, déclare SonarQube (`http://sonarqube:9000`) et le SMTP (`mailpit:1025`), crée le job `ecom-microservices` (qui lit le `Jenkinsfile` sur GitHub), transforme chaque fichier `/var/jenkins_home/.secrets/<id>` en credential `<id>` puis le supprime. Copié sous le nom `.override`, sinon Jenkins garderait l'ancienne version. |
+| `Jenkinsfile` (racine) | les 8 stages du pipeline, relus sur GitHub à chaque build |
+
+**`deploy/k8s/infra/` : l'infrastructure de prod (namespace `ecom`)**
+
+Chaque Service porte **le même nom que dans le compose** (`kafka`, `redis`, `keycloak`…) : les `*-docker.yml` du config-server marchent sans modification.
+
+| Fichier | Contenu | À retenir |
+|---|---|---|
+| `namespace.yaml` | namespace `ecom` | — |
+| `kafka.yaml` | StatefulSet Kafka (KRaft, 1 nœud) + disque 2 Go ; Service `kafka:29092` (pods), `kafka-external` localhost:9092 | StatefulSet car Kafka garde des données |
+| `kafka-ui.yaml` | localhost:8087 | — |
+| `redis.yaml` | localhost:6379, sans disque | limiteur de débit de la gateway |
+| `rabbitmq.yaml` | RabbitMQ + console, 5672 / 15672 | `emptyDir` sur `/var/lib/rabbitmq`, sinon il plante (`eacces`) |
+| `keycloak.yaml` | StatefulSet (`start-dev --import-realm`) + disque ; `keycloak:8080` (interne), `keycloak-external` localhost:8088 | admin lu dans le Secret `ecom-env`, realm monté depuis un ConfigMap |
+| `zipkin.yaml` | localhost:9411 | — |
+| `loki-config.yaml` | Loki en un seul processus (`-target=all`) | plus simple que `read`/`write`/`backend` du compose |
+| `loki.yaml` | StatefulSet + disque ; Service `loki-gateway` localhost:3100 | même nom que dans le compose |
+| `prometheus.yaml` | localhost:9090 | réutilise `loki/prometheus.yml` |
+| `grafana.yaml` | StatefulSet, admin anonyme, localhost:3000 | datasources de `loki/datasources/` |
+| `config.alloy` | découvre les pods du namespace, lit leurs journaux par l'API Kubernetes, envoie à Loki (tenant `tenant1`) | remplace la lecture par le socket Docker |
+| `alloy.yaml` | ServiceAccount + Role + RoleBinding + Deployment | le Role n'autorise que la lecture des pods et de leurs journaux |
+| `kustomization.yaml` | `namespace: ecom`, `resources` (les fichiers ci-dessus), `configMapGenerator` | les ConfigMaps sont fabriqués depuis des fichiers déjà dans le dépôt, sans copie : `keycloak/ecom-app-realm.json`, `loki/prometheus.yml`, `loki/datasources/datasources.yml`, `loki-config.yaml`, `config.alloy` |
+
+**`deploy/k8s/apps/` : les 7 services (namespace `ecom`)**
+
+Chaque fichier (`config-server.yaml`, `eureka.yaml`, `gateway.yaml`, `product.yaml`, `user.yaml`, `order.yaml`, `notification.yaml`) contient :
+- **un Deployment** :
+  - image `soffiane/<module>` (tag ajouté par `kustomization.yaml`), `SPRING_PROFILES_ACTIVE=docker` ;
+  - config-server monte le ConfigMap `config-server-config` sur `/config` (équivalent du dossier monté dans le compose) ;
+  - variables lues dans le **Secret `ecom-env`**, mêmes correspondances que le compose (ex. `POSTGRES_URL` ← clé `POSTGRES_PRODUCT_URL`) ;
+  - `SPRING_CONFIG_IMPORT=configserver:http://config-server:8888` (gateway, product, user, order) : sans config-server, le pod s'arrête au lieu de tourner sans config ;
+  - `EUREKA_INSTANCE_PREFER_IP_ADDRESS=true` : enregistrement Eureka par IP (un nom de pod n'est pas résolvable) ;
+  - initContainer `wait-config-server` (équivalent de `depends_on: service_healthy`), sauf config-server et eureka ;
+  - sondes `startupProbe` (jusqu'à 3 min au démarrage), `readinessProbe` (pas de trafic tant que pas prêt), `livenessProbe` (redémarrage s'il ne répond plus) ;
+  - `limits.memory: 768Mi` (comme `mem_limit`), `enableServiceLinks: false` (pas de `RABBITMQ_PORT=tcp://…` injecté par Kubernetes) ;
+- **un Service** : `ClusterIP` (product, user, order, notification, config-server : internes) ou `LoadBalancer` (gateway 8080, eureka 8761 : publiés sur localhost).
+
+`kustomization.yaml` : les 7 fichiers ; `configMapGenerator config-server-config` avec les 8 `config-server/src/main/resources/config/*.yml` lus en place (**un nouveau fichier de config doit être ajouté à cette liste**) ; `images:` + `newTag`, **la seule partie que Jenkins modifie** : changer ce tag et le commiter, c'est déployer.
+
+**`deploy/k8s/test/` : l'environnement de test (namespace `ecom-test`)**
+
+Rien n'est recopié : le test réutilise `infra/` et `apps/` et ne décrit que les différences.
+
+| Fichier | Rôle |
+|---|---|
+| `namespace.yaml` | namespace `ecom-test` |
+| `postgres.yaml`, `mongo.yaml` | PostgreSQL 16 et MongoDB 7 jetables (`emptyDir`) : les tests ne touchent jamais les bases cloud |
+| `keycloak-setup.yaml` | Job lancé par ArgoCD après chaque synchronisation (`hook: PostSync`) ; avec `kcadm.sh`, crée le client `ecom-tests` (jeton sans navigateur), le compte `acceptance` de Newman (PRODUCT, USER, ORDER) et le compte admin de user-service. Relançable sans rien casser |
+| `create-secret.sh` | crée une seule fois le Secret `ecom-test/ecom-env` (mots de passe aléatoires, URLs des bases jetables, mot de passe `acceptance` déposé dans Jenkins), sans rien afficher |
+| `kustomization.yaml` | voir ci-dessous |
+
+Le `kustomization.yaml` de test :
+- `namespace: ecom-test` ;
+- `resources` : 5 fichiers de `../infra/` (kafka, redis, rabbitmq, keycloak, zipkin : pas d'observabilité complète, pour la mémoire), les 7 de `../apps/`, les fichiers de test ;
+- `configMapGenerator` : realm Keycloak + 8 fichiers de config (**liste dupliquée**, à compléter ici aussi) ;
+- `patches` (modifient les objets sans toucher aux originaux) : tous les Services en `ClusterIP` ; gateway publiée sur localhost:**18080** et Keycloak sur **18088** ; Keycloak avec `KC_HOSTNAME=http://localhost:8088` (même émetteur de jeton que celui attendu par la gateway) ; utilisateur RabbitMQ lu dans le Secret (`guest` refusé hors localhost) ;
+- `images:` : le tag, changé par Jenkins **avant** celui de la prod.
+
+Modifier `apps/product.yaml` change donc **la prod et le test en même temps**.
+
+**`deploy/k8s/argocd/` : ce qu'ArgoCD surveille**
+
+| Fichier | Rôle |
+|---|---|
+| `infra.yaml` | Application `ecom-infra` : `deploy/k8s/infra` (master) → namespace `ecom` |
+| `apps.yaml` | Application `ecom-apps` : `deploy/k8s/apps` → `ecom` |
+| `test.yaml` | Application `ecom-test` : `deploy/k8s/test` → `ecom-test` |
+| `argocd-cm-patch.yaml` | `--load-restrictor LoadRestrictionsNone` (Kustomize peut lire hors de `deploy/k8s`, ex. les `*.yml` du config-server) + compte `jenkins` (jeton d'API seulement) |
+| `argocd-rbac-cm-patch.yaml` | le compte `jenkins` peut lire et synchroniser les Applications et lire le projet `default`, rien d'autre |
+| `argocd-server-lb.yaml` | interface et API sur https://localhost:9443 |
+
+Les 3 Applications ont `automated` (déploie dès que Git change), `prune` (supprime ce qui est retiré de Git) et `selfHeal` (annule les modifications faites à la main) : **toute modification passe par un commit**. Les Secrets `ecom-env` ne sont pas dans Git et ArgoCD ne les touche jamais.
+
+**Comment ça s'enchaîne à chaque push**
+1. Jenkins compile, teste, analyse (SonarQube) et pousse les images `soffiane/<module>:<sha>`.
+2. Il change le `newTag` de `test/kustomization.yaml`, commite, pousse ; ArgoCD déploie `ecom-test`.
+3. Newman teste la gateway de test.
+4. Si tout passe, Jenkins change le `newTag` de `apps/kustomization.yaml` ; ArgoCD déploie `ecom`.
+5. Mail de résultat dans Mailpit.
+
+#### Commandes kubectl utiles
+Toutes en lecture seule, sauf la dernière section. Astuce : `kubectl config set-context --current --namespace=ecom` évite de retaper `-n ecom`. Sous PowerShell, remplacer `grep` par `Select-String`.
+
+**Cluster et nœuds**
 ```bash
-kubectl get pods -n ecom                           # état des pods de prod (-n ecom-test pour le test)
-kubectl logs -n ecom deploy/product -c product     # journaux d'un service (-f pour suivre)
-kubectl describe pod -n ecom <pod>                 # pourquoi un pod ne démarre pas (section Events en bas)
-kubectl get deploy -n ecom product -o jsonpath='{..image}'   # version déployée
-kubectl rollout restart -n ecom deploy/product     # redémarrer un service (ArgoCD ne l'annule pas)
-kubectl get applications -n argocd                 # état des Applications ArgoCD
+kubectl config current-context        # cluster utilisé en ce moment (docker-desktop)
+kubectl config get-contexts           # tous les clusters connus ; changer : kubectl config use-context <nom>
+kubectl cluster-info                  # adresse de l'API Kubernetes
+kubectl get nodes -o wide             # les machines du cluster (ici une seule : desktop-control-plane), IP, version
+kubectl describe node desktop-control-plane   # capacité CPU/mémoire, ce qui est réservé, pods présents
+kubectl top nodes                     # consommation réelle (uniquement si metrics-server est installé, pas par défaut)
+kubectl version                       # version du client et du serveur
 ```
+
+**Namespaces : vue d'ensemble**
+```bash
+kubectl get namespaces                # ecom (prod), ecom-test, argocd, kube-system…
+kubectl get all -n ecom               # pods + deployments + statefulsets + services + replicasets d'un coup
+kubectl get pods -A                   # tous les pods de tous les namespaces
+kubectl api-resources                 # tous les types d'objets et leur nom court (po, svc, deploy, sts, cm…)
+```
+
+**Pods : ce qui tourne vraiment**
+```bash
+kubectl get pods -n ecom                      # READY 1/1 = prêt ; STATUS ; RESTARTS = nombre de redémarrages
+kubectl get pods -n ecom -o wide              # + IP du pod et nœud
+kubectl get pods -n ecom -w                   # suit les changements en direct (Ctrl+C pour sortir)
+kubectl get pods -n ecom -l app=product       # filtre par étiquette
+kubectl describe pod -n ecom <pod>            # image, variables, sondes, volumes et surtout les Events en bas
+kubectl get events -n ecom --sort-by=.lastTimestamp   # ce qui s'est passé récemment (pull d'image, sonde en échec, OOM…)
+```
+
+| Statut | Signification |
+|---|---|
+| `Running` + `1/1` | tout va bien |
+| `Running` + `0/1` | le conteneur tourne mais la `readinessProbe` échoue (pas encore prêt, ou config manquante) |
+| `Init:0/1` | l'initContainer attend encore (ici : config-server pas prêt) |
+| `CrashLoopBackOff` | l'application s'arrête et Kubernetes la relance en boucle → lire les journaux avec `--previous` |
+| `ImagePullBackOff` / `ErrImagePull` | image introuvable ou accès refusé (tag, nom, identifiants Docker Hub) |
+| `Pending` | pas de place sur le nœud, ou disque (PVC) non disponible → `describe pod` |
+| `OOMKilled` (dans `describe`) | a dépassé `limits.memory` (768Mi) |
+| `Completed` | un Job qui a fini (normal pour `keycloak-setup`) |
+
+**Journaux**
+```bash
+kubectl logs -n ecom deploy/product                 # journaux d'un service (pod choisi par Kubernetes)
+kubectl logs -n ecom deploy/product -f              # en continu
+kubectl logs -n ecom deploy/product --since=10m     # les 10 dernières minutes
+kubectl logs -n ecom deploy/product --previous      # ceux du conteneur précédent, celui qui a planté
+kubectl logs -n ecom deploy/gateway -c wait-config-server   # journaux de l'initContainer
+kubectl logs -n ecom deploy/gateway | grep ERROR    # filtrer
+```
+
+**Deployments, StatefulSets : les versions déployées**
+```bash
+kubectl get deploy -n ecom                    # READY 1/1, UP-TO-DATE, AVAILABLE
+kubectl get sts -n ecom                       # Kafka, Keycloak, Loki, Grafana
+kubectl get deploy -n ecom -o custom-columns=NOM:.metadata.name,IMAGE:.spec.template.spec.containers[0].image
+                                              # tag d'image de chaque service (ex. soffiane/product:46acfd1)
+kubectl rollout status -n ecom deploy/product # attend la fin d'un déploiement en cours
+kubectl rollout history -n ecom deploy/product   # les versions successives
+kubectl get deploy -n ecom product -o yaml    # le manifest tel que le cluster le voit (avec ce que Kustomize a ajouté)
+```
+
+**Services et accès réseau**
+```bash
+kubectl get svc -n ecom                       # TYPE (ClusterIP / LoadBalancer), PORT(S), EXTERNAL-IP (localhost pour les LB)
+kubectl get endpoints -n ecom product         # les IP des pods derrière un Service ; vide = aucun pod prêt
+kubectl port-forward -n ecom svc/product 18081:8081   # rend un Service interne joignable sur localhost:18081 (Ctrl+C pour arrêter)
+kubectl run -n ecom tmp --rm -it --image=busybox --restart=Never -- wget -qO- http://product:8081/actuator/health
+                                              # test depuis l'intérieur du cluster (pod jetable, supprimé à la sortie)
+```
+
+**Configuration, secrets, disques**
+```bash
+kubectl get configmap -n ecom                 # config-server-config-<suffixe>, keycloak-realm-…, prometheus-config-…
+kubectl describe configmap -n ecom <nom>      # contenu (les fichiers *.yml du config-server)
+kubectl get secret -n ecom                    # ecom-env
+kubectl describe secret -n ecom ecom-env      # la liste des clés avec leur taille, SANS les valeurs
+kubectl get pvc -n ecom                       # disques : Bound = attaché ; data-keycloak-0, data-kafka-0…
+kubectl exec -n ecom deploy/product -- env | grep -i postgres   # variables vues par le conteneur (⚠ affiche les valeurs)
+```
+
+**Entrer dans un conteneur**
+```bash
+kubectl exec -n ecom -it deploy/product -- sh           # shell dans le conteneur (exit pour sortir)
+kubectl exec -n ecom deploy/product -- wget -qO- localhost:8081/actuator/health/readiness
+```
+
+**ArgoCD depuis kubectl**
+```bash
+kubectl get applications -n argocd            # SYNC STATUS (Synced/OutOfSync) et HEALTH (Healthy/Progressing/Degraded)
+kubectl get application -n argocd ecom-apps -o jsonpath='{.status.sync.revision}'   # commit Git déployé
+kubectl describe application -n argocd ecom-apps   # détail d'une erreur de synchronisation
+```
+
+**Vérifications rapides pour ce projet**
+```bash
+kubectl get pods -n ecom; kubectl get pods -n ecom-test               # tout en 1/1 Running ?
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/actuator/health/readiness   # gateway de prod : 200
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/products                    # sans jeton : 401
+curl -s -o /dev/null -w '%{http_code}\n' localhost:18080/actuator/health/readiness  # gateway de test : 200
+kubectl get applications -n argocd                                    # 3 × Synced / Healthy
+```
+
+**Actions (elles modifient le cluster)**
+```bash
+kubectl rollout restart -n ecom deploy/product    # redémarre les pods d'un service (ArgoCD ne l'annule pas)
+kubectl delete pod -n ecom <pod>                  # supprime un pod : le Deployment en recrée un aussitôt
+kubectl scale -n ecom deploy/product --replicas=2 # ⚠ annulé par ArgoCD (selfHeal) : passer par Git
+kubectl edit -n ecom deploy/product               # ⚠ idem, annulé par ArgoCD en quelques secondes
+```
+
+**Diagnostiquer un service qui ne marche pas** : `get pods` (statut) → `describe pod` (Events en bas) → `logs` / `logs --previous` (erreur de l'application) → `get endpoints` (le Service a-t-il un pod derrière ?).
 
 ### Étape 0 : activer Kubernetes
 Docker Desktop → Settings → Kubernetes → *Enable Kubernetes*. Vérifier : `kubectl config current-context` → `docker-desktop`. Prévoir au moins 12 Go de mémoire pour Docker (cluster complet + outils CI).
