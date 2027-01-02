@@ -1525,7 +1525,7 @@ Résultat : 7 images `soffiane/<module>:46acfd1` sur Docker Hub, commits `ci: de
 | Symptôme | Cause | Correction |
 |---|---|---|
 | stage 5 : `incorrect username or password` sur `auth.docker.io` | credential `dockerhub` avec le mot de passe du compte ou l'e-mail | identifiant Docker Hub + *Personal Access Token* Read & Write |
-| stage 6 : `URL rejected: Bad hostname` au `git push` | la valeur du credential `github` contenait un `@` (mot de passe du compte), écrite dans l'URL | jeton *fine-grained* ; le `Jenkinsfile` passe maintenant les identifiants par un *credential helper*, jamais dans l'URL |
+| stage 6 : `URL rejected: Bad hostname` au `git push` | la valeur du credential `github` contenait un `@` (mot de passe du compte), écrite dans l'URL | jeton *fine-grained* ; le `Jenkinsfile` donne maintenant le jeton à git par la liaison `gitUsernamePassword` (`GIT_ASKPASS`), jamais dans l'URL |
 | stage 6 : `permission denied: projects, get` | le compte ArgoCD `jenkins` ne pouvait pas lire le projet `default` | ligne `projects, get` dans `argocd-rbac-cm-patch.yaml` |
 | stage 7 : 500 sur toutes les routes, pods pourtant prêts | la gateway a démarré pendant le remplacement de config-server et a tourné sans sa configuration (import `optional:`) | `SPRING_CONFIG_IMPORT` obligatoire dans les manifests : le pod redémarre au lieu de tourner mal configuré |
 | stage 7 : 503 juste après le déploiement | la gateway ne voit les nouvelles instances qu'après leur enregistrement Eureka (cache ~30 s) | attente du routage avant Newman |

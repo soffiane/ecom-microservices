@@ -5,7 +5,8 @@ def MODULES = ['config-server', 'eureka', 'gateway', 'product', 'user', 'order',
 // commit du tag dans le kustomization d'un environnement ; ArgoCD le déploie
 def gitopsDeploy(String kustomization, String envName) {
     withEnv(["KFILE=${kustomization}", "ENV_NAME=${envName}"]) {
-        withCredentials([usernamePassword(credentialsId: 'github', usernameVariable: 'GIT_USER', passwordVariable: 'GIT_TOKEN')]) {
+        // jeton fourni à git par la liaison gitUsernamePassword (GIT_ASKPASS), jamais dans l'URL ni dans la commande
+        withCredentials([gitUsernamePassword(credentialsId: 'github', gitToolName: 'Default')]) {
             sh '''
                 # guillemets : un sha comme 4500e39 serait lu par YAML comme un nombre (4500×10^39) et Kustomize le refuse
                 sed -i "s/newTag: .*/newTag: \\"$SHORT_SHA\\"/" "$KFILE"
@@ -14,10 +15,9 @@ def gitopsDeploy(String kustomization, String envName) {
                 git add "$KFILE"
                 # rien à committer si ce tag est déjà déployé (build relancé sur le même commit)
                 git diff --cached --quiet || git commit -m "ci: deploy $ENV_NAME $SHORT_SHA [skip ci]"
-                # identifiants passés par un credential helper, jamais dans l'URL (un @ ou un : dans la valeur casserait l'URL)
-                # rebase sur master : un commit poussé pendant le build ne fait plus échouer le push
-                git -c credential.helper='!f() { echo "username=$GIT_USER"; echo "password=$GIT_TOKEN"; }; f' pull --rebase -q https://github.com/soffiane/ecom-microservices.git master
-                git -c credential.helper='!f() { echo "username=$GIT_USER"; echo "password=$GIT_TOKEN"; }; f' push https://github.com/soffiane/ecom-microservices.git HEAD:master
+                # rebase sur master (dépôt public : pas de jeton) : un commit poussé pendant le build ne fait plus échouer le push
+                git pull --rebase -q https://github.com/soffiane/ecom-microservices.git master
+                git push https://github.com/soffiane/ecom-microservices.git HEAD:master
             '''
         }
     }
