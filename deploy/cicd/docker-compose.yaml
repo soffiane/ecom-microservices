@@ -1,0 +1,56 @@
+# Outils CI : Jenkins, SonarQube, Mailpit. Lancement depuis la racine du repo :
+#   docker compose -f deploy/cicd/docker-compose.yaml up -d --build
+services:
+  jenkins:
+    build: ./jenkins
+    container_name: jenkins
+    # shortcut: root + socket Docker = contrôle total de Docker sur la machine, acceptable en local uniquement
+    user: root
+    ports:
+      - "8090:8080"
+    environment:
+      # les conteneurs Testcontainers tournent sur le démon de l'hôte : leurs ports se joignent par host.docker.internal
+      - TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal
+    volumes:
+      - jenkins_home:/var/jenkins_home
+      - maven_repo:/root/.m2
+      - /var/run/docker.sock:/var/run/docker.sock
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - cicd
+
+  sonarqube:
+    image: sonarqube:community
+    container_name: sonarqube
+    ports:
+      - "9000:9000"
+    environment:
+      # Elasticsearch embarqué : évite d'avoir à régler vm.max_map_count dans la VM de Docker Desktop
+      - SONAR_ES_BOOTSTRAP_CHECKS_DISABLE=true
+    # shortcut: base H2 intégrée (non migrable), ajouter un PostgreSQL si l'historique doit être conservé
+    volumes:
+      - sonarqube_data:/opt/sonarqube/data
+      - sonarqube_extensions:/opt/sonarqube/extensions
+      - sonarqube_logs:/opt/sonarqube/logs
+    networks:
+      - cicd
+
+  mailpit:
+    image: axllent/mailpit
+    container_name: mailpit
+    ports:
+      - "8025:8025"   # boîte de réception web
+      - "1025:1025"   # SMTP
+    networks:
+      - cicd
+
+volumes:
+  jenkins_home:
+  maven_repo:
+  sonarqube_data:
+  sonarqube_extensions:
+  sonarqube_logs:
+
+networks:
+  cicd:

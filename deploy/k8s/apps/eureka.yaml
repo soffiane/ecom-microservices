@@ -1,0 +1,41 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eureka
+spec:
+  selector:
+    matchLabels: { app: eureka }
+  template:
+    metadata:
+      labels: { app: eureka }
+    spec:
+      # pas de variables *_PORT=tcp://… injectées par Kubernetes (RABBITMQ_PORT serait écrasé)
+      enableServiceLinks: false
+      containers:
+        - name: eureka
+          image: soffiane/eureka
+          ports:
+            - containerPort: 8761
+          resources:
+            limits: { memory: 768Mi }
+          # sondes activées d'office par Spring Boot quand il détecte Kubernetes
+          startupProbe:
+            httpGet: { path: /actuator/health/readiness, port: 8761 }
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: 8761 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: 8761 }
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: eureka
+spec:
+  type: LoadBalancer
+  selector: { app: eureka }
+  ports:
+    - { port: 8761 }

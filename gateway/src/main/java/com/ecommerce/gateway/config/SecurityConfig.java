@@ -37,6 +37,8 @@ public class SecurityConfig {
                         // probes pour le healthcheck Docker / Kubernetes : statut seul (UP/DOWN), sans détails ;
                         // /actuator/health complet (détails des dépendances) reste derrière un token
                         .pathMatchers("/actuator/health/liveness", "/actuator/health/readiness").permitAll()
+                        // documentation d'API : Swagger UI de la gateway et specs des services (déjà publiques sur chaque service)
+                        .pathMatchers("/swagger-ui.html", "/swagger-ui/**", "/webjars/**", "/v3/api-docs/**", "/docs/**").permitAll()
                         .pathMatchers("/products/**").hasRole("PRODUCT")
                         // inscription libre : création de compte sans token (le compte reçoit ensuite le rôle USER)
                         .pathMatchers(HttpMethod.POST, "/users").permitAll()

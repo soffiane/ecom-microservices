@@ -135,6 +135,21 @@ class GatewayConfigTest {
         assertEquals(expectedForwardedPath, result[1]);
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "/docs/product/v3/api-docs, product-api-docs",
+            "/docs/user/v3/api-docs,    user-api-docs",
+            "/docs/order/v3/api-docs,   order-api-docs"
+    })
+    void apiDocsRoute_shouldForwardToServiceOpenApiSpec(String path, String expectedRoute) {
+        //when
+        String[] result = forward(path);
+
+        //then
+        assertEquals(expectedRoute, result[0]);
+        assertEquals("/v3/api-docs", result[1]);
+    }
+
     // les chemins /api/v1/... ne sont pas exposés : routés, ils seraient réécrits en /api/v1/api/v1/...
     @ParameterizedTest
     @CsvSource({"/api/v1/products/12", "/api/v1/users/6b0ae07bf894a41c5e3f7533", "/api/v1/cart/items", "/api/v1/orders"})

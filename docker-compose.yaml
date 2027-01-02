@@ -160,7 +160,10 @@ services:
   keycloak:
     image: quay.io/keycloak/keycloak:26.8.2
     container_name: keycloak
-    command: start-dev
+    # --import-realm : crée le realm ecom-app depuis keycloak/ecom-app-realm.json s'il n'existe pas encore (volume vide) ;
+    # un realm déjà présent n'est pas modifié
+    #command: start-dev
+    command: start-dev --import-realm
     ports:
       - "8088:8080"
     environment:
@@ -174,6 +177,8 @@ services:
     volumes:
       # base H2 de start-dev (realms, utilisateurs) : sans volume, perdue à chaque recréation du conteneur
       - keycloak_data:/opt/keycloak/data
+      # export versionné (sans utilisateurs ni clés de signature : Keycloak en génère à l'import)
+      - ./keycloak/ecom-app-realm.json:/opt/keycloak/data/import/ecom-app-realm.json:ro
     networks:
       - ms_network
 
@@ -282,6 +287,13 @@ services:
       - RABBITMQ_USERNAME=${RABBITMQ_USERNAME}
       - RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD}
       - RABBITMQ_VIRTUAL_HOST=${RABBITMQ_VIRTUAL_HOST}
+    # readiness (actuator ajouté à notification) ; wget disponible dans l'image Jib
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8086/actuator/health/readiness"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
     networks:
       - ms_network
 

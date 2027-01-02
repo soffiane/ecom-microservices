@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: config-server
+spec:
+  selector:
+    matchLabels: { app: config-server }
+  template:
+    metadata:
+      labels: { app: config-server }
+    spec:
+      # pas de variables *_PORT=tcp://… injectées par Kubernetes (RABBITMQ_PORT serait écrasé)
+      enableServiceLinks: false
+      containers:
+        - name: config-server
+          image: soffiane/config-server
+          ports:
+            - containerPort: 8888
+          env:
+            - { name: SPRING_PROFILES_ACTIVE, value: "native,docker" }
+            - { name: SPRING_CLOUD_CONFIG_SERVER_NATIVE_SEARCH_LOCATIONS, value: /config }
+            - name: RABBITMQ_HOST
+              valueFrom: { secretKeyRef: { name: ecom-env, key: RABBITMQ_HOST } }
+            - name: RABBITMQ_PORT
+              valueFrom: { secretKeyRef: { name: ecom-env, key: RABBITMQ_PORT } }
+            - name: RABBITMQ_USERNAME
+              valueFrom: { secretKeyRef: { name: ecom-env, key: RABBITMQ_USERNAME } }
+            - name: RABBITMQ_PASSWORD
+              valueFrom: { secretKeyRef: { name: ecom-env, key: RABBITMQ_PASSWORD } }
+            - name: RABBITMQ_VIRTUAL_HOST
+              valueFrom: { secretKeyRef: { name: ecom-env, key: RABBITMQ_VIRTUAL_HOST } }
+          resources:
+            limits: { memory: 768Mi }
+          # sondes activées d'office par Spring Boot quand il détecte Kubernetes
+          startupProbe:
+            httpGet: { path: /actuator/health/readiness, port: 8888 }
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: 8888 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: 8888 }
+            periodSeconds: 10
+          volumeMounts:
+            - { name: config, mountPath: /config }
+      volumes:
+        - name: config
+          configMap: { name: config-server-config }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: config-server
+spec:
+  type: ClusterIP
+  selector: { app: config-server }
+  ports:
+    - { port: 8888 }

@@ -93,6 +93,13 @@ class SecurityRulesTest {
     }
 
     @Test
+    void apiDocumentation_shouldBePublic() {
+        assertThat(status("/swagger-ui.html", null)).isNotIn(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN);
+        assertThat(status("/v3/api-docs/swagger-config", null)).isEqualTo(HttpStatus.OK);
+        assertThat(status("/docs/product/v3/api-docs", null)).isNotIn(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN);
+    }
+
+    @Test
     void unlistedPath_shouldRequireAuthentication() {
         assertThat(status("/unknown", null)).isEqualTo(HttpStatus.UNAUTHORIZED);
         assertThat(status("/unknown", "user-token")).isNotIn(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN);

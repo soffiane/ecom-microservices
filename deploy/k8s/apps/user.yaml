@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user
+spec:
+  selector:
+    matchLabels: { app: user }
+  template:
+    metadata:
+      labels: { app: user }
+    spec:
+      # pas de variables *_PORT=tcp://… injectées par Kubernetes (RABBITMQ_PORT serait écrasé)
+      enableServiceLinks: false
+      initContainers:
+        # remplace depends_on: service_healthy : l'import optional: du config-server démarrerait le service sans sa config
+        - name: wait-config-server
+          image: busybox
+          command: [sh, -c, "until wget -q --spider http://config-server:8888/actuator/health; do sleep 3; done"]
+      containers:
+        - name: user
+          image: soffiane/user
+          ports:
+            - containerPort: 8082
+          env:
+            - { name: SPRING_PROFILES_ACTIVE, value: "docker" }
+            # le nom du pod n'est pas résolvable par DNS : enregistrement Eureka par IP (gateway et order appellent ces adresses)
+            - { name: EUREKA_INSTANCE_PREFER_IP_ADDRESS, value: "true" }
+            - name: MONGODB_URI
+              valueFrom: { secretKeyRef: { name: ecom-env, key: MONGODB_URI } }
+            - name: KEYCLOAK_URL
+              valueFrom: { secretKeyRef: { name: ecom-env, key: KEYCLOAK_URL } }
+            - name: KEYCLOAK_REALM
+              valueFrom: { secretKeyRef: { name: ecom-env, key: KEYCLOAK_REALM } }
+            - name: KEYCLOAK_ADMIN_CLIENT_ID
+              valueFrom: { secretKeyRef: { name: ecom-env, key: KEYCLOAK_ADMIN_CLIENT_ID } }
+            - name: KEYCLOAK_ADMIN_USERNAME
+              valueFrom: { secretKeyRef: { name: ecom-env, key: KEYCLOAK_ADMIN_USERNAME } }
+            - name: KEYCLOAK_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: ecom-env, key: KEYCLOAK_ADMIN_PASSWORD } }
+            - name: KEYCLOAK_APP_CLIENT_UID
+              valueFrom: { secretKeyRef: { name: ecom-env, key: KEYCLOAK_APP_CLIENT_UID } }
+            - name: RABBITMQ_HOST
+              valueFrom: { secretKeyRef: { name: ecom-env, key: RABBITMQ_HOST } }
+            - name: RABBITMQ_PORT
+              valueFrom: { secretKeyRef: { name: ecom-env, key: RABBITMQ_PORT } }
+            - name: RABBITMQ_USERNAME
+              valueFrom: { secretKeyRef: { name: ecom-env, key: RABBITMQ_USERNAME } }
+            - name: RABBITMQ_PASSWORD
+              valueFrom: { secretKeyRef: { name: ecom-env, key: RABBITMQ_PASSWORD } }
+            - name: RABBITMQ_VIRTUAL_HOST
+              valueFrom: { secretKeyRef: { name: ecom-env, key: RABBITMQ_VIRTUAL_HOST } }
+          resources:
+            limits: { memory: 768Mi }
+          # sondes activées d'office par Spring Boot quand il détecte Kubernetes
+          startupProbe:
+            httpGet: { path: /actuator/health/readiness, port: 8082 }
+            periodSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: 8082 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: 8082 }
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: user
+spec:
+  type: ClusterIP
+  selector: { app: user }
+  ports:
+    - { port: 8082 }

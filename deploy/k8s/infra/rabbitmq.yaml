@@ -1,0 +1,38 @@
+# Broker local (les services utilisent celui défini par RABBITMQ_HOST dans le Secret, comme dans le compose)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rabbitmq
+spec:
+  selector:
+    matchLabels: { app: rabbitmq }
+  template:
+    metadata:
+      labels: { app: rabbitmq }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: rabbitmq
+          # variante « management » = l'image du compose + le plugin rabbitmq_management
+          image: rabbitmq:management
+          readinessProbe:
+            exec: { command: [rabbitmq-diagnostics, ping] }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # sans volume, le cookie Erlang du dossier de l'image est illisible (eacces) : le compose montait un volume ici
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/rabbitmq }
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq
+spec:
+  type: LoadBalancer
+  selector: { app: rabbitmq }
+  ports:
+    - { name: amqp, port: 5672 }
+    - { name: management, port: 15672 }

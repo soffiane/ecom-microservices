@@ -37,6 +37,8 @@ spring:
       kafka:
         binder:
           brokers: localhost:9092
+          # en-têtes de trace ajoutés au message : la consommation dans notification rejoint la trace de POST /orders
+          enable-observation: true
 #      rabbit:
 #        bindings:
 #          placeOrder-out-0:

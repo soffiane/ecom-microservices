@@ -89,3 +89,15 @@ resilience4j:
         failureRateThreshold: 50
         automaticTransitionFromOpenToHalfOpenEnabled: true
         slidingWindowType: COUNT_BASED
+
+# Swagger UI agrégé de la gateway (http://localhost:8080/swagger-ui.html) : une entrée par service,
+# specs lues par les routes /docs/<service>/v3/api-docs de GatewayConfig (servi aussi avec le profil docker)
+springdoc:
+  swagger-ui:
+    urls:
+      - name: product-service
+        url: /docs/product/v3/api-docs
+      - name: user-service
+        url: /docs/user/v3/api-docs
+      - name: order-service
+        url: /docs/order/v3/api-docs

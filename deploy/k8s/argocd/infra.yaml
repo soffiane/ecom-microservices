@@ -1,0 +1,21 @@
+# kubectl apply -n argocd -f deploy/k8s/argocd/infra.yaml : ArgoCD suit deploy/k8s/infra sur master et synchronise seul
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ecom-infra
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/soffiane/ecom-microservices.git
+    targetRevision: master
+    path: deploy/k8s/infra
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: ecom
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

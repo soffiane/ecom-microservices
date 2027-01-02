@@ -1,0 +1,4 @@
+# kubectl -n argocd patch configmap argocd-cm --type merge --patch-file deploy/k8s/argocd/argocd-cm-patch.yaml
+# autorise les configMapGenerator à lire les fichiers hors de deploy/k8s (config-server, loki, keycloak)
+data:
+  kustomize.buildOptions: --load-restrictor LoadRestrictionsNone

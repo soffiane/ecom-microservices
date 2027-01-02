@@ -104,7 +104,7 @@ Sous Windows PowerShell : `.\mvnw.cmd`. Lancer les services depuis la racine du 
 
 ## API
 
-Swagger UI sur chaque service : `http://localhost:<port>/swagger-ui.html` (spec : `/v3/api-docs`).
+Swagger UI sur chaque service : `http://localhost:<port>/swagger-ui.html` (spec : `/v3/api-docs`). **Swagger UI agrégé** sur la gateway : http://localhost:8080/swagger-ui.html, liste déroulante product / user / order (specs lues par les routes `/docs/<service>/v3/api-docs`, publiques). Lecture seule : le bouton *Try it out* vise l'adresse interne du service (`servers` de la spec) et les chemins `/api/v1/...`, non routés par la gateway ; pour appeler l'API, passer par `/products`, `/users`… avec un token.
 
 ### product-service (`/api/v1/products`)
 | Méthode | Chemin | Description |
@@ -401,7 +401,7 @@ Ajout d'un **service de notification** qui consomme les événements de commande
 
 **DTO de communication** : les services échangent des DTO, jamais leurs entités JPA. `OrderCreatedEvent` (`orderId`, `userId`, `status`, `items`, `totalAmount`, `createdAt`) et `OrderItemDTO` (`id`, `productId`, `quantity`, `price` unitaire, `subTotal`) sont **dupliqués** dans `order/dto` et `notification/dto` (pas de bibliothèque partagée) : chaque service reste indépendant, mais un champ renommé d'un côté arrive vide de l'autre. Les faire évoluer ensemble, en ajoutant des champs plutôt qu'en les renommant.
 
-Le service **notification** (`notification/`, port **8086**, Spring Boot 4.2.0, `spring-cloud-stream` + binder Kafka ; `spring-boot-starter-rabbitmq` de l'époque RabbitMQ est commenté dans le pom) est autonome : sa configuration est dans son propre `application.yaml` (pas de config-server, pas d'Eureka, pas d'API HTTP). Lancement : `cd notification && ./mvnw spring-boot:run`.
+Le service **notification** (`notification/`, port **8086**, Spring Boot 4.2.0, `spring-cloud-stream` + binder Kafka ; `spring-boot-starter-rabbitmq` de l'époque RabbitMQ est commenté dans le pom) est autonome : sa configuration est dans son propre `application.yaml` (pas de config-server, pas d'Eureka, pas d'API métier ; serveur web uniquement pour actuator : `/actuator/health`, `/actuator/prometheus`). Lancement : `cd notification && ./mvnw spring-boot:run`.
 
 **Points d'attention**
 - **Clé de routage exacte** : un message dont la clé ne correspond à aucun binding est jeté sans erreur (une clé `.order.key` faisait disparaître tous les événements). Pas de `mandatory` ni de *publisher confirms* : order ne sait pas si le message a été routé.
@@ -682,7 +682,7 @@ En général, on branche Keycloak sur la **gateway**, qui fait toutes les vérif
 ```
 
 ### Keycloak en local
-Le service `keycloak` du `docker-compose.yaml` racine (image `quay.io/keycloak/keycloak`, mode `start-dev`) écoute sur **http://localhost:8088**. Le compte administrateur initial du realm `master` est lu dans le `.env` racine (`KC_BOOTSTRAP_ADMIN_USERNAME`, `KC_BOOTSTRAP_ADMIN_PASSWORD`, défaut de développement `admin`/`admin` si absents ; avant : écrit en clair dans le compose). Il n'est créé qu'au premier démarrage, volume vide : ensuite, changer le mot de passe dans la console (realm `master` → Users → admin → Credentials). La base de `start-dev` (realms, utilisateurs) est gardée dans le volume `keycloak_data` : elle survit à `docker compose up --force-recreate`, pas à `docker compose down -v`.
+Le service `keycloak` du `docker-compose.yaml` racine (image `quay.io/keycloak/keycloak`, mode `start-dev`) écoute sur **http://localhost:8088**. Le compte administrateur initial du realm `master` est lu dans le `.env` racine (`KC_BOOTSTRAP_ADMIN_USERNAME`, `KC_BOOTSTRAP_ADMIN_PASSWORD`, défaut de développement `admin`/`admin` si absents ; avant : écrit en clair dans le compose). Le realm **`ecom-app` est versionné** dans `keycloak/ecom-app-realm.json` (export `kc.sh export --realm ecom-app --users skip`, clés de signature retirées) et importé au démarrage (`start-dev --import-realm`) **seulement s'il n'existe pas** : sur un volume vide on retrouve le realm, le client `oauth2-pkce` et ses rôles `ORDER`, `PRODUCT`, `USER` ; Keycloak génère de nouvelles clés. Les **utilisateurs ne sont pas exportés** : recréer le compte d'administration utilisé par user-service (rôles `realm-management`) et les comptes de test. Pour mettre l'export à jour après un changement dans la console : `docker compose stop keycloak`, puis `MSYS_NO_PATHCONV=1 docker compose run --rm --no-deps -v "$(pwd -W)/keycloak:/tmp/export" keycloak export --dir /tmp/export --realm ecom-app --users skip` (Git Bash), retirer le bloc `org.keycloak.keys.KeyProvider` du fichier, `docker compose start keycloak`. Le compte admin du master n'est créé qu'au premier démarrage, volume vide : ensuite, changer le mot de passe dans la console (realm `master` → Users → admin → Credentials). La base de `start-dev` (realms, utilisateurs) est gardée dans le volume `keycloak_data` : elle survit à `docker compose up --force-recreate`, pas à `docker compose down -v`.
 
 ### Configuration du realm `ecom-app`
 Tout se fait dans la console d'administration (http://localhost:8088, realm `ecom-app`).
@@ -819,7 +819,7 @@ Pour réimporter : *Realm settings* → *Action* → **Partial import** sur un r
 | Outil | URL | Rôle |
 |---|---|---|
 | Grafana | http://localhost:3000 | Tableaux de bord (accès anonyme admin) |
-| Prometheus | http://localhost:9090 | Métriques (`/actuator/prometheus` de product, user et order, toutes les 3 s, sur `host.docker.internal:8081-8083` pour les services lancés depuis l'IDE et `product:8081`, `user:8082`, `order:8083` pour les conteneurs, Prometheus étant aussi sur `ms_network`) : la cible qui ne tourne pas apparaît DOWN dans Status > Targets |
+| Prometheus | http://localhost:9090 | Métriques (`/actuator/prometheus` de product, user et order, toutes les 3 s, sur `host.docker.internal:8081-8083` pour les services lancés depuis l'IDE et `product:8081`, `user:8082`, `order:8083` pour les conteneurs ; notification sur `host.docker.internal:8086` / `notification:8086`, Prometheus étant aussi sur `ms_network`) : la cible qui ne tourne pas apparaît DOWN dans Status > Targets |
 | Loki (gateway) | http://localhost:3100 | Logs, stockage `filesystem` (volume `loki-data`) |
 | Alloy | http://localhost:12345 | Collecte des logs (fichiers `logs/*.log` + conteneurs Docker) → Loki (tenant `tenant1`) |
 | Zipkin | http://localhost:9411 | Traces distribuées |
@@ -1072,6 +1072,113 @@ docker rm -f $(docker ps -q)          # supprime de force tous les conteneurs en
 ```
 `docker system prune -a --volumes --force` supprime les conteneurs arrêtés, réseaux et images inutilisés, le cache de build (`-a` : toutes les images non utilisées par un conteneur) **et les volumes** (`--volumes` : bases PostgreSQL, Keycloak, Grafana…), sans confirmation (`--force`). À éviter sauf remise à zéro voulue ; voir l'annexe pour un nettoyage sans perte de données.
 
+## CI/CD : Jenkins, SonarQube, Jib, ArgoCD, Kubernetes
+
+Chaîne locale qui n'utilise que Docker Desktop (rien d'autre à installer) :
+
+```
+push GitHub ──(Poll SCM 2 min)──> Jenkins ── tests Maven ── SonarQube (quality gate) ── jib:build soffiane/<module>:<sha>
+                                     │                                                          │
+                                     └── mail (Mailpit) succès / échec        commit « newTag: <sha> [skip ci] »
+                                                                                                │
+                              Kubernetes de Docker Desktop <── ArgoCD (sync auto) <── deploy/k8s/apps/kustomization.yaml
+```
+
+| Fichier | Rôle |
+|---|---|
+| `deploy/cicd/docker-compose.yaml` | Jenkins (8090), SonarQube (9000), Mailpit (SMTP 1025, boîte web 8025) |
+| `deploy/cicd/jenkins/` | image Jenkins : JDK 21, client Docker (Testcontainers), plugins (`plugins.txt`) |
+| `Jenkinsfile` | pipeline : Init → Build & tests → SonarQube → Images → Deploy (GitOps) → mail |
+| `deploy/k8s/infra/` | Kafka, kafka-ui, Redis, RabbitMQ, Keycloak, Zipkin, Loki (mono-binaire), Prometheus, Grafana, Alloy |
+| `deploy/k8s/apps/` | les 7 services (Deployment + Service) ; `kustomization.yaml` porte le tag déployé |
+| `deploy/k8s/argocd/` | deux `Application` ArgoCD (`ecom-infra`, `ecom-apps`) et le patch `argocd-cm` |
+
+Choix qui évitent de réécrire la configuration :
+- **Mêmes noms de Service que dans le compose** (`config-server`, `eureka`, `kafka:29092`, `redis`, `keycloak:8080`, `zipkin`, `loki-gateway`) : les pods tournent avec le profil `docker` et lisent les `*-docker.yml` existants sans modification.
+- **Les Services `LoadBalancer` de Docker Desktop écoutent sur localhost** : gateway 8080, Keycloak 8088 (l'`iss` des jetons reste `http://localhost:8088/...`), Grafana 3000, kafka-ui 8087, Eureka 8761, Zipkin 9411, Prometheus 9090. ⇒ **arrêter le compose racine** (`docker compose down`) avant de lancer le cluster : mêmes ports.
+- Les fichiers de configuration sont lus **à leur place** par Kustomize (`configMapGenerator`) : `config-server/src/main/resources/config/` (monté sur `/config` comme dans le compose), `keycloak/ecom-app-realm.json`, `loki/prometheus.yml`, `loki/datasources/`.
+- `enableServiceLinks: false` sur tous les pods : sinon Kubernetes injecte des variables `<SERVICE>_PORT=tcp://…` (`RABBITMQ_PORT`, `KAFKA_PORT`…) qui écrasent ou cassent la configuration.
+- `EUREKA_INSTANCE_PREFER_IP_ADDRESS=true` sur gateway, product, user, order : le nom d'un pod n'est pas résolvable par DNS, un enregistrement par nom donne `UnknownHostException` (500) sur toutes les routes de la gateway.
+- Un `initContainer` attend `config-server` (remplace `depends_on: service_healthy` : avec l'import `optional:`, un service démarré trop tôt tournerait sans sa config).
+
+### Étape 0 : activer Kubernetes
+Docker Desktop → Settings → Kubernetes → *Enable Kubernetes*. Vérifier : `kubectl config current-context` → `docker-desktop`. Prévoir au moins 12 Go de mémoire pour Docker (cluster complet + outils CI).
+
+### Étape 1 : lancer les outils CI
+```bash
+docker compose -f deploy/cicd/docker-compose.yaml up -d --build
+docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword   # mot de passe du premier écran
+```
+1. **Jenkins** (http://localhost:8090) : coller le mot de passe, « Select plugins to install » → *None* (les plugins sont déjà dans l'image), créer le compte admin.
+2. **SonarQube** (http://localhost:9000, `admin`/`admin` puis nouveau mot de passe) :
+   - My Account → Security → générer un jeton *Global Analysis Token* ;
+   - Administration → Configuration → Webhooks → *Create* : URL `http://jenkins:8080/sonarqube-webhook/` (sans lui, `waitForQualityGate` attend jusqu'au timeout).
+3. **Credentials Jenkins** (Manage Jenkins → Credentials → System → Global) :
+
+   | ID | Type | Contenu |
+   |---|---|---|
+   | `dockerhub` | Username with password | identifiant Docker Hub + Personal Access Token (Read & Write) |
+   | `github` | Username with password | identifiant GitHub + PAT *fine-grained* limité à ce dépôt, permission **Contents: Read and write** |
+   | `sonar-token` | Secret text | le jeton SonarQube |
+
+4. **Manage Jenkins → System** :
+   - *SonarQube servers* : cocher « Environment variables », nom **`sonarqube`**, URL `http://sonarqube:9000`, jeton `sonar-token` ;
+   - *Extended E-mail Notification* : SMTP server `mailpit`, port `1025`, sans authentification ni SSL ; *E-mail Notification* (mailer de base) : mêmes valeurs, puis « Test configuration » ;
+   - *Jenkins Location* : adresse e-mail de l'administrateur, par ex. `jenkins@ecom.local`.
+5. **Job** : New Item → *Pipeline* `ecom-microservices` → Pipeline script from SCM → Git, `https://github.com/soffiane/ecom-microservices.git` (credential `github` si le dépôt est privé), branche `*/master`, Script Path `Jenkinsfile`. Lancer une première fois à la main : le déclencheur `pollSCM` du Jenkinsfile n'est enregistré qu'après ce premier build.
+
+### Étape 2 : ce que fait le pipeline
+| Stage | Commande | Échec si |
+|---|---|---|
+| Init | `git rev-parse --short=7 HEAD` → `SHORT_SHA` ; commit `[skip ci]` → tous les stages sont sautés, pas de mail | — |
+| Build & tests | `sh ./mvnw -B verify` dans chaque module (JaCoCo produit `target/site/jacoco/jacoco.xml`), rapports JUnit publiés | un test échoue |
+| SonarQube | `sonar-maven-plugin:sonar`, projet `ecom-<module>`, puis `waitForQualityGate abortPipeline: true` | quality gate rouge |
+| Images | `jib:build -Djib.to.tags=$SHORT_SHA` : `soffiane/<module>:latest` **et** `:<sha>` poussés sur Docker Hub | push refusé (PAT) |
+| Deploy (GitOps) | `newTag: <sha>` dans `deploy/k8s/apps/kustomization.yaml`, commit `ci: deploy <sha> [skip ci]`, push sur master | master a bougé entre-temps (push refusé : relancer) |
+| post | `emailext` vers `dev@ecom.local` : résultat, commit, lien ; journal joint en cas d'échec | — |
+
+`[skip ci]` empêche la boucle : ni Jenkins ni GitHub Actions (qui respecte ce marqueur nativement) ne rejouent le commit de déploiement.
+
+### Étape 3 : premier déploiement Kubernetes (sans ArgoCD, pour valider)
+```bash
+docker compose down                                             # libère les ports du compose racine
+kubectl create namespace ecom
+kubectl -n ecom create secret generic ecom-env --from-env-file=.env   # secrets depuis le .env racine, jamais dans Git
+kubectl kustomize --load-restrictor LoadRestrictionsNone deploy/k8s/infra | kubectl apply -f -
+kubectl kustomize --load-restrictor LoadRestrictionsNone deploy/k8s/apps  | kubectl apply -f -
+kubectl -n ecom get pods -w
+```
+Après une modification du `.env` : `kubectl -n ecom create secret generic ecom-env --from-env-file=.env --dry-run=client -o yaml | kubectl apply -f -`, puis `kubectl -n ecom rollout restart deploy`.
+Le `.env` doit contenir `KC_BOOTSTRAP_ADMIN_USERNAME` et `KC_BOOTSTRAP_ADMIN_PASSWORD` : contrairement au compose (`:-admin`), un `secretKeyRef` n'a pas de valeur par défaut, et sans ces clés Keycloak démarre **sans aucun compte admin**. Ils ne servent qu'au premier démarrage (volume vide) : s'ils manquaient, les ajouter, recréer le Secret, puis `kubectl -n ecom scale statefulset keycloak --replicas=0`, `kubectl -n ecom delete pvc data-keycloak-0`, `--replicas=1`.
+Keycloak repart d'un volume vide : le realm est importé, mais **pas les utilisateurs** (recréer le compte d'administration utilisé par user-service et les comptes de test).
+Le Kubernetes de Docker Desktop utilise les images du Docker local : les images construites par `jib:dockerBuild` sont visibles sans push.
+
+### Étape 4 : ArgoCD
+```bash
+kubectl create namespace argocd
+kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+kubectl -n argocd patch configmap argocd-cm --type merge --patch-file deploy/k8s/argocd/argocd-cm-patch.yaml
+kubectl -n argocd rollout restart deploy argocd-repo-server
+kubectl apply -n argocd -f deploy/k8s/argocd/infra.yaml -f deploy/k8s/argocd/apps.yaml
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d   # mot de passe de « admin »
+kubectl -n argocd port-forward svc/argocd-server 9443:443                                              # UI : https://localhost:9443
+```
+Si le dépôt GitHub est privé : Settings → Repositories → *Connect repo* (HTTPS, PAT en lecture seule). ArgoCD interroge le dépôt toutes les 3 minutes : après le commit de Jenkins, le nouveau tag est déployé sans intervention (*Refresh* pour ne pas attendre).
+
+### Comment vérifier
+| Quoi | Comment | Attendu |
+|---|---|---|
+| Outils CI | http://localhost:8090, http://localhost:9000, http://localhost:8025 | les trois pages répondent |
+| Pipeline vert | *Build Now* sur le job | 5 stages verts, 7 projets `ecom-*` dans SonarQube avec couverture, 7 tags `<sha>` sur Docker Hub, commit `ci: deploy … [skip ci]` sur GitHub, mail **SUCCESS** dans Mailpit |
+| Pipeline rouge | pousser un commit qui casse un test | mail **FAILURE** avec le journal joint, aucune image poussée, aucun commit de déploiement |
+| Cluster | `kubectl -n ecom get pods` | tous `Running` et `READY 1/1` |
+| Gateway | `curl -i localhost:8080/actuator/health/readiness` puis `curl -i localhost:8080/products` | 200, puis 401 sans jeton |
+| Déploiement du tag | `kubectl -n ecom get deploy product -o jsonpath='{..image}'` | `soffiane/product:<sha du dernier build>` |
+| ArgoCD | UI https://localhost:9443 | `ecom-infra` et `ecom-apps` *Synced* / *Healthy* |
+| Observabilité | Grafana http://localhost:3000 → Explore → Loki `{namespace="ecom"}` ; Prometheus http://localhost:9090/targets | logs des pods ; cibles `product:8081`… UP (`host.docker.internal` DOWN, normal) |
+
+Limites connues : Poll SCM (jusqu'à 2 min de délai, pas de webhook vers localhost) ; les 7 modules sont reconstruits à chaque push ; Jenkins tourne en root avec le socket Docker (local uniquement) ; SonarQube sur sa base H2 intégrée (non migrable) ; bases de données toujours dans le cloud (Secret `ecom-env`) ; un seul réplica par composant ; pas de scan de vulnérabilités (Trivy / OWASP).
+
 ## Tests
 
 ```bash
@@ -1104,11 +1211,11 @@ cd <module> && ./mvnw test                     # unitaires + intégration (Docke
 13. **Sécurité avec Keycloak** : la gateway valide les JWT et vérifie les rôles client de `oauth2-pkce` par route ; inscription publique ; user-service vérifie aussi le token et crée chaque utilisateur dans Keycloak via l'API d'administration (rôle `USER`, compensation en cas d'échec) ; order transmet le token à user-service.
 14. **Dockerisation** : images construites par Dockerfile, puis Cloud Native Buildpacks (health-checker pour les healthchecks), puis Jib (méthode active, images `soffiane/<module>`) ; configuration `*-docker.yml` par nom de service, correction de la clé Zipkin pour Boot 4, ports des services commentés (accès par la gateway).
 15. **Bonnes pratiques de production** (audit, voir [TODO](#todo--bonnes-pratiques-microservices-restant-à-mettre-en-place)) : actuator restreint (plus de `shutdown` ni de `"*"`), probes et healthchecks, Flyway pour product, timeouts d'order ; puis un circuit breaker par service dans la gateway, retry limité aux GET, quota par utilisateur, DLQ Kafka, conteneurs non root avec limites mémoire, logs JSON dans Docker, Prometheus sur les conteneurs, échantillonnage des traces paramétrable, versions alignées (Boot 4.2.0, Cloud 2026.0.0).
+16. **CI/CD** (voir [CI/CD](#cicd--jenkins-sonarqube-jib-argocd-kubernetes)) : Jenkins, SonarQube (JaCoCo dans les 7 poms) et Mailpit en conteneurs, `Jenkinsfile` (tests, quality gate, images Jib taguées par commit, commit GitOps, mail), manifests Kustomize `deploy/k8s` (infra + 7 services) déployés par ArgoCD sur le Kubernetes de Docker Desktop.
 
 ## À venir / points ouverts
 - Sécurité : product et order restent en `permitAll` : dans Docker leurs ports ne sont pas publiés (accès uniquement par la gateway), mais hors Docker (`spring-boot:run`) ils restent joignables directement sans token ; les endpoints actuator exposés (`health` avec détails, `info`, `prometheus`) restent publics sur product, user et order ; un compte inscrit reçoit `USER` et peut donc lister et modifier tous les utilisateurs ; pas d'export du realm versionné dans le dépôt.
 - Résilience des appels inter-services : timeouts, étendre le circuit breaker aux autres appels distants (lecture du panier, commande), un breaker par service distant dans order et dans la gateway.
-- Observabilité : notification n'envoie ni traces ni métriques (pas d'actuator).
 - Le contrôle de stock à l'ajout au panier ne tient pas compte de la quantité déjà dans le panier.
 
 ## Annexe : réduire le disque virtuel de Docker Desktop (Windows / WSL2)
@@ -1170,14 +1277,23 @@ Second lot (janvier 2027), anciens réglages conservés en commentaire :
 | Versions incohérentes | tous les modules en Spring Boot 4.2.0 + Spring Cloud 2026.0.0 (eureka n'est plus sur un SNAPSHOT) | `grep -n "<version>4\.\|spring-cloud.version>" */pom.xml` ; `./mvnw test` dans chaque module |
 | En-têtes de sécurité | déjà ajoutés par défaut par Spring Security sur la gateway | `curl -sI localhost:8080/products` → `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cache-Control: no-cache…` |
 
+Troisième lot (janvier 2027) :
+
+| Point | Changement | Comment vérifier |
+|---|---|---|
+| notification non observable | actuator (`health`, `info`, `prometheus`, probes), serveur web 8086, traces Zipkin, healthcheck compose, cible Prometheus ; observation Kafka (`enable-observation`) dans order et notification | `docker ps` → notification `(healthy)` ; http://localhost:9090/targets → `notification:8086` UP ; après un `POST /orders`, Zipkin → la trace de la commande contient un span `notification` (consommation Kafka) |
+| Pas de documentation d'API agrégée | Swagger UI de la gateway avec les specs des trois services (`/docs/<service>/v3/api-docs`, publiques) | http://localhost:8080/swagger-ui.html → liste déroulante product / user / order ; `GatewayConfigTest.apiDocsRoute_shouldForwardToServiceOpenApiSpec`, `SecurityRulesTest.apiDocumentation_shouldBePublic` |
+| Realm Keycloak non versionné | `keycloak/ecom-app-realm.json` (sans utilisateurs ni clés), importé par `start-dev --import-realm` si le realm n'existe pas | `docker logs keycloak \| grep -i import` → `Realm 'ecom-app' already exists. Import skipped` ; sur un volume vide : `Realm 'ecom-app' imported` |
+| Pas de pipeline | `.github/workflows/ci.yml` : un job par module, `./mvnw -B verify` (tests + Testcontainers) sur chaque push sur master et chaque pull request (sauf changements `*.md` / `images/`) | après le push : onglet **Actions** du dépôt GitHub, 7 jobs verts |
+
 ### Reste à faire
 
 | # | Manque | Pourquoi pas encore | Impact du changement |
 |---|---|---|---|
-| 1 | **Pipeline CI/CD** (tests par module, scans Trivy / OWASP, `jib:build` avec tag = SHA du commit) et **tags d'images immuables** | attend le choix de la plateforme (GitHub Actions conseillé, le dépôt est sur GitHub) | identifiants Docker Hub en secrets du dépôt ; `image:` du compose à paramétrer par tag |
+| 1 | **Suite du pipeline** : scans Trivy / OWASP des images et des dépendances, webhook GitHub au lieu du Poll SCM, build des seuls modules modifiés (le pipeline Jenkins + ArgoCD est en place, voir « CI/CD ») | demande un Jenkins joignable depuis GitHub (tunnel ou serveur) | étape de scan dans le `Jenkinsfile` ; les tags immuables (`<sha>`) sont déjà utilisés par Kubernetes |
 | 2 | **config-server et Eureka sans authentification** | touche les 7 services (identifiants dans chaque client) | basic auth + identifiants dans les `.env` ; un oubli empêche un service de lire sa config ou de s'enregistrer |
 | 3 | **product et order font confiance au réseau** (`permitAll`) | décision acceptée pour l'instant (accès direct hors Docker) | resource server JWT dans product et order (comme user) ; les appels internes gardent le token (déjà propagé par order) ; tests à adapter |
-| 4 | **Keycloak en mode production** (`start`, PostgreSQL, HTTPS) | nécessite une base et des certificats | nouveau service ou base cloud, export/import du realm (#14) avant la bascule |
+| 4 | **Keycloak en mode production** (`start`, PostgreSQL, HTTPS) | nécessite une base et des certificats | nouveau service ou base cloud, realm déjà versionné (`keycloak/ecom-app-realm.json`) |
 | 5 | **Actuator sur un port de gestion séparé** (`management.server.port`) | change les healthchecks, Prometheus et la sécurité de chaque service | healthchecks du compose et cibles Prometheus sur le nouveau port |
 | 6 | **Transactional outbox** pour l'événement de commande | nouvelle table + relais (job planifié ou Debezium) | l'événement part après le commit ; plus de requête bloquée 60 s si Kafka est en panne |
 | 7 | **Idempotence du consommateur** | notification ne fait que journaliser : rien à dédoublonner tant qu'aucune notification réelle n'est envoyée | à faire avec l'envoi réel (table des `orderId` traités) |
@@ -1187,8 +1303,5 @@ Second lot (janvier 2027), anciens réglages conservés en commentaire :
 | 11 | **Pagination** de `GET /products` et `GET /users` | change le format de réponse (contrat d'API) | les clients reçoivent une `Page` au lieu d'une liste |
 | 12 | **Haute disponibilité** (2+ instances d'Eureka et du config-server, Kafka 3 brokers) | infrastructure de production (Kubernetes ou équivalent) | en local : mémoire ; en production : réplication Kafka, Eureka en pair |
 | 13 | **Tests de contrat** (order ↔ product/user, order ↔ notification) et **test de bout en bout** Kafka | nouveau outillage (Spring Cloud Contract / Pact, Testcontainers Kafka) | à brancher dans le pipeline (#1) |
-| 14 | **Realm Keycloak versionné** (`kc.sh export --users skip`, `--import-realm`) | l'export peut contenir des secrets de clients : à relire avant de le commiter | environnement recréable depuis le dépôt |
-| 15 | **CORS** sur la gateway | pas encore de frontend (origine inconnue) | à ajouter avec le frontend, limité à son origine |
-| 16 | **Rate limiting sur les autres routes** | le quota actuel (1 req/s) est un exemple de cours, inadapté à `/cart` ou `/orders` | définir des quotas par route |
-| 17 | **Documentation OpenAPI agrégée** dans la gateway | ajout de springdoc WebFlux et de routes `/v3/api-docs` | une seule page Swagger pour les trois services |
-| 18 | **notification observable** (actuator, métriques, traces, healthcheck) | ajoute un serveur web au service | dépendances actuator + web, port 8086 utilisé |
+| 14 | **CORS** sur la gateway | pas encore de frontend (origine inconnue) | à ajouter avec le frontend, limité à son origine |
+| 15 | **Rate limiting sur les autres routes** | le quota actuel (1 req/s) est un exemple de cours, inadapté à `/cart` ou `/orders` | définir des quotas par route |

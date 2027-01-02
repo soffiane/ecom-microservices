@@ -38,6 +38,8 @@ spring:
         binder:
           # listener INTERNAL : sur 9092 (EXTERNAL) le broker renvoie localhost:9092, injoignable depuis un conteneur
           brokers: kafka:29092
+          # en-têtes de trace ajoutés au message : la consommation dans notification rejoint la trace de POST /orders
+          enable-observation: true
 #      rabbit:
 #        bindings:
 #          placeOrder-out-0:

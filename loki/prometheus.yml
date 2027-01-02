@@ -34,3 +34,11 @@ scrape_configs:
       - targets: ['host.docker.internal:8083', 'order:8083']
         labels:
           application: 'order-service'
+  - job_name: 'notification'
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 3s
+    static_configs:
+      # host.docker.internal : lancé depuis l'IDE ; notification:8086 : conteneur (réseau ms_network)
+      - targets: ['host.docker.internal:8086', 'notification:8086']
+        labels:
+          application: 'notification'

@@ -34,6 +34,13 @@ spring:
 server:
   port: 8086
 
+management:
+  tracing:
+    export:
+      zipkin:
+        # défaut localhost:9411 = le conteneur lui-même
+        endpoint: ${ZIPKIN_URL:http://zipkin:9411/api/v2/spans}
+
 # conteneur : logs JSON (ECS) sur la sortie standard, lus par Alloy via Docker
 logging:
   structured:

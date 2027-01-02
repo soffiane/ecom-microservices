@@ -1,0 +1,33 @@
+# Infrastructure + observabilité (équivalent des services non applicatifs du docker-compose.yaml racine).
+# Les fichiers de config hors de ce dossier sont lus avec --load-restrictor LoadRestrictionsNone (réglé dans argocd-cm).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ecom
+resources:
+  - namespace.yaml
+  - kafka.yaml
+  - kafka-ui.yaml
+  - redis.yaml
+  - rabbitmq.yaml
+  - keycloak.yaml
+  - zipkin.yaml
+  - loki.yaml
+  - prometheus.yaml
+  - grafana.yaml
+  - alloy.yaml
+configMapGenerator:
+  - name: keycloak-realm
+    files:
+      - ../../../keycloak/ecom-app-realm.json
+  - name: prometheus-config
+    files:
+      - ../../../loki/prometheus.yml
+  - name: grafana-datasources
+    files:
+      - ../../../loki/datasources/datasources.yml
+  - name: loki-config
+    files:
+      - loki-config.yaml
+  - name: alloy-config
+    files:
+      - config.alloy
