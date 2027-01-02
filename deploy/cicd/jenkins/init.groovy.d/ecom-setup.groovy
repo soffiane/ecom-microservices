@@ -5,6 +5,7 @@ import com.cloudbees.plugins.credentials.SystemCredentialsProvider
 import com.cloudbees.plugins.credentials.domains.Domain
 import hudson.plugins.git.BranchSpec
 import hudson.plugins.git.GitSCM
+import hudson.plugins.git.extensions.impl.MessageExclusion
 import hudson.plugins.sonar.SonarGlobalConfiguration
 import hudson.plugins.sonar.SonarInstallation
 import hudson.tasks.Mailer
@@ -51,11 +52,11 @@ emailExt.getMailAccount().setSmtpHost('mailpit')
 emailExt.getMailAccount().setSmtpPort('1025')
 emailExt.save()
 
-// job Pipeline lu depuis le Jenkinsfile du dépôt (public : pas d'identifiant pour le checkout)
-if (jenkins.getItem('ecom-microservices') == null) {
-    def scm = new GitSCM(GitSCM.createRepoList('https://github.com/soffiane/ecom-microservices.git', null), [new BranchSpec('*/master')], null, null, [])
-    def job = jenkins.createProject(WorkflowJob, 'ecom-microservices')
-    job.setDefinition(new CpsScmFlowDefinition(scm, 'Jenkinsfile'))
-    job.save()
-}
+// job Pipeline lu depuis le Jenkinsfile du dépôt (public : pas d'identifiant pour le checkout) ; redéfini à chaque démarrage
+// MessageExclusion : le Poll SCM ignore les commits [skip ci] (déploiements poussés par Jenkins, docs) → aucun build vide
+def scm = new GitSCM(GitSCM.createRepoList('https://github.com/soffiane/ecom-microservices.git', null), [new BranchSpec('*/master')], null, null,
+        [new MessageExclusion('(?s).*\\[skip ci\\].*')])
+def job = jenkins.getItem('ecom-microservices') ?: jenkins.createProject(WorkflowJob, 'ecom-microservices')
+job.setDefinition(new CpsScmFlowDefinition(scm, 'Jenkinsfile'))
+job.save()
 jenkins.save()
