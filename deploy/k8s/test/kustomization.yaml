@@ -1,0 +1,104 @@
+# Environnement de test (namespace ecom-test) : mêmes manifests que ecom, sans observabilité, avec des bases locales jetables.
+# newTag est réécrit par le Jenkinsfile (stage « Déploiement de test ») ; la prod (deploy/k8s/apps) ne reçoit le tag qu'après les tests Newman.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ecom-test
+resources:
+  - namespace.yaml
+  - ../infra/kafka.yaml
+  - ../infra/redis.yaml
+  - ../infra/rabbitmq.yaml
+  - ../infra/keycloak.yaml
+  - ../infra/zipkin.yaml
+  - ../apps/config-server.yaml
+  - ../apps/eureka.yaml
+  - ../apps/gateway.yaml
+  - ../apps/product.yaml
+  - ../apps/user.yaml
+  - ../apps/order.yaml
+  - ../apps/notification.yaml
+  - postgres.yaml
+  - mongo.yaml
+  - keycloak-setup.yaml
+configMapGenerator:
+  - name: keycloak-realm
+    files:
+      - ../../../keycloak/ecom-app-realm.json
+  - name: config-server-config
+    files:
+      - ../../../config-server/src/main/resources/config/gateway.yml
+      - ../../../config-server/src/main/resources/config/gateway-docker.yml
+      - ../../../config-server/src/main/resources/config/order-service.yml
+      - ../../../config-server/src/main/resources/config/order-service-docker.yml
+      - ../../../config-server/src/main/resources/config/product-service.yml
+      - ../../../config-server/src/main/resources/config/product-service-docker.yml
+      - ../../../config-server/src/main/resources/config/user-service.yml
+      - ../../../config-server/src/main/resources/config/user-service-docker.yml
+patches:
+  # les ports localhost (8080, 8088, 6379…) appartiennent à ecom : tout passe en ClusterIP…
+  - target: { kind: Service }
+    patch: |-
+      - op: replace
+        path: /spec/type
+        value: ClusterIP
+  # …sauf la gateway et Keycloak, publiés sur d'autres ports pour Newman
+  - target: { kind: Service, name: gateway }
+    patch: |-
+      - op: replace
+        path: /spec/type
+        value: LoadBalancer
+      - op: replace
+        path: /spec/ports/0
+        value: { port: 18080, targetPort: 8080 }
+  - target: { kind: Service, name: keycloak-external }
+    patch: |-
+      - op: replace
+        path: /spec/type
+        value: LoadBalancer
+      - op: replace
+        path: /spec/ports/0
+        value: { port: 18088, targetPort: 8080 }
+  # iss fixe = celui attendu par gateway-docker.yml / user-service-docker.yml, quelle que soit l'URL d'appel (18088)
+  - patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: keycloak
+      spec:
+        template:
+          spec:
+            containers:
+              - name: keycloak
+                env:
+                  - { name: KC_HOSTNAME, value: "http://localhost:8088" }
+  # compte RabbitMQ du Secret (guest est refusé hors localhost)
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: rabbitmq
+      spec:
+        template:
+          spec:
+            containers:
+              - name: rabbitmq
+                env:
+                  - name: RABBITMQ_DEFAULT_USER
+                    valueFrom: { secretKeyRef: { name: ecom-env, key: RABBITMQ_USERNAME } }
+                  - name: RABBITMQ_DEFAULT_PASS
+                    valueFrom: { secretKeyRef: { name: ecom-env, key: RABBITMQ_PASSWORD } }
+images:
+  - name: soffiane/config-server
+    newTag: latest
+  - name: soffiane/eureka
+    newTag: latest
+  - name: soffiane/gateway
+    newTag: latest
+  - name: soffiane/product
+    newTag: latest
+  - name: soffiane/user
+    newTag: latest
+  - name: soffiane/order
+    newTag: latest
+  - name: soffiane/notification
+    newTag: latest

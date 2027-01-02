@@ -1,0 +1,13 @@
+# kubectl apply -f deploy/k8s/argocd/argocd-server-lb.yaml : interface et API d'ArgoCD sur https://localhost:9443
+# (le Jenkins du compose y accède par host.docker.internal:9443), sans port-forward
+apiVersion: v1
+kind: Service
+metadata:
+  name: argocd-server-external
+  namespace: argocd
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: argocd-server
+  ports:
+    - { port: 9443, targetPort: 8080 }

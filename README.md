@@ -1077,21 +1077,24 @@ docker rm -f $(docker ps -q)          # supprime de force tous les conteneurs en
 Chaîne locale qui n'utilise que Docker Desktop (rien d'autre à installer) :
 
 ```
-push GitHub ──(Poll SCM 2 min)──> Jenkins ── tests Maven ── SonarQube (quality gate) ── jib:build soffiane/<module>:<sha>
-                                     │                                                          │
-                                     └── mail (Mailpit) succès / échec        commit « newTag: <sha> [skip ci] »
-                                                                                                │
-                              Kubernetes de Docker Desktop <── ArgoCD (sync auto) <── deploy/k8s/apps/kustomization.yaml
+push GitHub ─(Poll SCM 2 min)─> Jenkins : 1 checkout → 2 build → 3 tests → 4 SonarQube (quality gate) → 5 image Jib <module>:<sha>
+                                   │
+                                   ├─ 6 commit du tag dans deploy/k8s/test ──> ArgoCD ──> namespace ecom-test (bases jetables)
+                                   ├─ 7 Newman (collection acceptance/) sur la gateway de test (localhost:18080)
+                                   ├─ 8 commit du tag dans deploy/k8s/apps ──> ArgoCD ──> namespace ecom (« production »)
+                                   └─ mail (Mailpit) succès / échec
 ```
 
 | Fichier | Rôle |
 |---|---|
 | `deploy/cicd/docker-compose.yaml` | Jenkins (8090), SonarQube (9000), Mailpit (SMTP 1025, boîte web 8025) |
-| `deploy/cicd/jenkins/` | image Jenkins : JDK 21, client Docker (Testcontainers), plugins (`plugins.txt`) |
-| `Jenkinsfile` | pipeline : Init → Build & tests → SonarQube → Images → Deploy (GitOps) → mail |
+| `deploy/cicd/jenkins/` | image Jenkins : JDK 21, client Docker (Testcontainers, Newman), CLI ArgoCD, plugins (`plugins.txt`), script de configuration `init.groovy.d/` |
+| `Jenkinsfile` | pipeline en 8 stages (ci-dessous) + mail |
+| `acceptance/ecom.postman_collection.json` | tests d'acceptation Newman (aussi utilisable dans Postman) |
+| `deploy/k8s/test/` | environnement `ecom-test` : mêmes manifests que `infra/` et `apps/` + PostgreSQL et MongoDB jetables + job de comptes Keycloak |
 | `deploy/k8s/infra/` | Kafka, kafka-ui, Redis, RabbitMQ, Keycloak, Zipkin, Loki (mono-binaire), Prometheus, Grafana, Alloy |
 | `deploy/k8s/apps/` | les 7 services (Deployment + Service) ; `kustomization.yaml` porte le tag déployé |
-| `deploy/k8s/argocd/` | deux `Application` ArgoCD (`ecom-infra`, `ecom-apps`) et le patch `argocd-cm` |
+| `deploy/k8s/argocd/` | trois `Application` ArgoCD (`ecom-infra`, `ecom-apps`, `ecom-test`), patchs `argocd-cm` / `argocd-rbac-cm` (compte `jenkins`), Service `argocd-server-external` (localhost:9443) |
 
 Choix qui évitent de réécrire la configuration :
 - **Mêmes noms de Service que dans le compose** (`config-server`, `eureka`, `kafka:29092`, `redis`, `keycloak:8080`, `zipkin`, `loki-gateway`) : les pods tournent avec le profil `docker` et lisent les `*-docker.yml` existants sans modification.
@@ -1104,38 +1107,51 @@ Choix qui évitent de réécrire la configuration :
 ### Étape 0 : activer Kubernetes
 Docker Desktop → Settings → Kubernetes → *Enable Kubernetes*. Vérifier : `kubectl config current-context` → `docker-desktop`. Prévoir au moins 12 Go de mémoire pour Docker (cluster complet + outils CI).
 
-### Étape 1 : lancer les outils CI
+### Étape 1 : lancer et configurer les outils CI
 ```bash
 docker compose -f deploy/cicd/docker-compose.yaml up -d --build
-docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword   # mot de passe du premier écran
 ```
-1. **Jenkins** (http://localhost:8090) : coller le mot de passe, « Select plugins to install » → *None* (les plugins sont déjà dans l'image), créer le compte admin.
-2. **SonarQube** (http://localhost:9000, `admin`/`admin` puis nouveau mot de passe) :
-   - My Account → Security → générer un jeton *Global Analysis Token* ;
-   - Administration → Configuration → Webhooks → *Create* : URL `http://jenkins:8080/sonarqube-webhook/` (sans lui, `waitForQualityGate` attend jusqu'au timeout).
-3. **Credentials Jenkins** (Manage Jenkins → Credentials → System → Global) :
+**Configuré automatiquement** par `deploy/cicd/jenkins/init.groovy.d/ecom-setup.groovy` (copié dans l'image, rejoué à chaque démarrage de Jenkins) : assistant d'installation sauté, URL `http://localhost:8090/`, serveur SonarQube **`sonarqube`** (`http://sonarqube:9000`, credential `sonar-token`), SMTP `mailpit:1025` (mailer de base et Extended E-mail), job Pipeline **`ecom-microservices`** (dépôt public, branche `*/master`, `Jenkinsfile`).
 
-   | ID | Type | Contenu |
+**Une seule fois, côté SonarQube** (API avec le compte `admin`/`admin` d'origine) :
+```bash
+SUB=$(docker network inspect cicd_cicd --format '{{(index .IPAM.Config 0).Subnet}}')
+# un webhook vers une adresse privée est refusé sans cette autorisation
+curl -u admin:admin -X POST localhost:9000/api/settings/set --data-urlencode key=sonar.validateWebhooks.allowedAddresses --data-urlencode "values=$SUB"
+curl -u admin:admin -X POST localhost:9000/api/webhooks/create --data-urlencode name=jenkins --data-urlencode url=http://jenkins:8080/sonarqube-webhook/
+# jeton d'analyse transmis directement à Jenkins (jamais affiché), converti en credential sonar-token au redémarrage
+curl -s -u admin:admin -X POST localhost:9000/api/user_tokens/generate --data-urlencode name=jenkins --data-urlencode type=GLOBAL_ANALYSIS_TOKEN \
+  | python -c "import sys,json; sys.stdout.write(json.load(sys.stdin)['token'])" \
+  | docker exec -i jenkins sh -c 'cat > /var/jenkins_home/.sonar-token'
+docker restart jenkins
+```
+Sans le webhook, `waitForQualityGate` attend jusqu'au timeout (10 min). Changer ensuite le mot de passe `admin` de SonarQube à la première connexion sur http://localhost:9000.
+
+**À faire à la main** (jetons personnels) :
+1. Connexion à http://localhost:8090 : utilisateur `admin`, mot de passe `docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword` (le changer ensuite : admin → Security).
+2. Manage Jenkins → Credentials → System → Global credentials → *Add Credentials*, type *Username with password* :
+
+   | ID | Username | Password |
    |---|---|---|
-   | `dockerhub` | Username with password | identifiant Docker Hub + Personal Access Token (Read & Write) |
-   | `github` | Username with password | identifiant GitHub + PAT *fine-grained* limité à ce dépôt, permission **Contents: Read and write** |
-   | `sonar-token` | Secret text | le jeton SonarQube |
+   | `dockerhub` | identifiant Docker Hub | Personal Access Token Docker Hub (Read & Write) |
+   | `github` | identifiant GitHub | PAT *fine-grained* limité à ce dépôt, permission **Contents: Read and write** |
 
-4. **Manage Jenkins → System** :
-   - *SonarQube servers* : cocher « Environment variables », nom **`sonarqube`**, URL `http://sonarqube:9000`, jeton `sonar-token` ;
-   - *Extended E-mail Notification* : SMTP server `mailpit`, port `1025`, sans authentification ni SSL ; *E-mail Notification* (mailer de base) : mêmes valeurs, puis « Test configuration » ;
-   - *Jenkins Location* : adresse e-mail de l'administrateur, par ex. `jenkins@ecom.local`.
-5. **Job** : New Item → *Pipeline* `ecom-microservices` → Pipeline script from SCM → Git, `https://github.com/soffiane/ecom-microservices.git` (credential `github` si le dépôt est privé), branche `*/master`, Script Path `Jenkinsfile`. Lancer une première fois à la main : le déclencheur `pollSCM` du Jenkinsfile n'est enregistré qu'après ce premier build.
+3. Job `ecom-microservices` → *Build Now*. Le déclencheur `pollSCM` du Jenkinsfile n'est enregistré qu'après ce premier build.
 
 ### Étape 2 : ce que fait le pipeline
 | Stage | Commande | Échec si |
 |---|---|---|
-| Init | `git rev-parse --short=7 HEAD` → `SHORT_SHA` ; commit `[skip ci]` → tous les stages sont sautés, pas de mail | — |
-| Build & tests | `sh ./mvnw -B verify` dans chaque module (JaCoCo produit `target/site/jacoco/jacoco.xml`), rapports JUnit publiés | un test échoue |
-| SonarQube | `sonar-maven-plugin:sonar`, projet `ecom-<module>`, puis `waitForQualityGate abortPipeline: true` | quality gate rouge |
-| Images | `jib:build -Djib.to.tags=$SHORT_SHA` : `soffiane/<module>:latest` **et** `:<sha>` poussés sur Docker Hub | push refusé (PAT) |
-| Deploy (GitOps) | `newTag: <sha>` dans `deploy/k8s/apps/kustomization.yaml`, commit `ci: deploy <sha> [skip ci]`, push sur master | master a bougé entre-temps (push refusé : relancer) |
+| 1. Checkout | `checkout scm` (plugin Git), `SHORT_SHA` ; un commit `[skip ci]` saute tous les stages et le mail | — |
+| 2. Build | `sh ./mvnw -B compile` dans chaque module (le wrapper fixe la version de Maven : pas de plugin Maven Integration) | erreur de compilation |
+| 3. Tests | `sh ./mvnw -B verify` : tests unitaires (JUnit 5, Mockito) et d'intégration (Testcontainers), couverture JaCoCo ; rapports publiés par le plugin JUnit | un test échoue |
+| 4. SonarQube | `sonar-maven-plugin:sonar`, projet `ecom-<module>`, puis `waitForQualityGate abortPipeline: true` | quality gate rouge |
+| 5. Image | `jib:build -Djib.to.tags=$SHORT_SHA` : `soffiane/<module>:latest` et `:<sha>` sur Docker Hub. C'est le livrable : Jib part des classes, pas du jar | push refusé (PAT) |
+| 6. Déploiement de test | `newTag: <sha>` dans `deploy/k8s/test/kustomization.yaml`, commit `ci: deploy test <sha> [skip ci]`, push ; `argocd app wait ecom-test --sync --health` | pods pas prêts en 15 min |
+| 7. Tests d'acceptation | Newman (`postman/newman`, lancé par le socket Docker) sur `host.docker.internal:18080`, rapport JUnit publié | une assertion échoue : **la production n'est pas touchée** |
+| 8. Déploiement en production | même commit sur `deploy/k8s/apps/kustomization.yaml`, `argocd app wait ecom-apps` | pods pas prêts en 15 min |
 | post | `emailext` vers `dev@ecom.local` : résultat, commit, lien ; journal joint en cas d'échec | — |
+
+Pourquoi pas le plugin Maven Integration, Helm ni Kubernetes Continuous Deploy : le premier sert aux jobs « Maven project » (déconseillés au profit de Pipeline), le dépôt utilise déjà Kustomize (compris nativement par ArgoCD), et le plugin Kubernetes CD est abandonné ; surtout, **ArgoCD déploie les deux environnements**, Jenkins ne fait que promouvoir le tag par des commits. Selenium / Cypress testent une interface web : il n'y en a pas encore, d'où Newman pour l'API.
 
 `[skip ci]` empêche la boucle : ni Jenkins ni GitHub Actions (qui respecte ce marqueur nativement) ne rejouent le commit de déploiement.
 
@@ -1153,15 +1169,37 @@ Le `.env` doit contenir `KC_BOOTSTRAP_ADMIN_USERNAME` et `KC_BOOTSTRAP_ADMIN_PAS
 Keycloak repart d'un volume vide : le realm est importé, mais **pas les utilisateurs** (recréer le compte d'administration utilisé par user-service et les comptes de test).
 Le Kubernetes de Docker Desktop utilise les images du Docker local : les images construites par `jib:dockerBuild` sont visibles sans push.
 
+### Étape 3 bis : environnement de test `ecom-test`
+```bash
+bash deploy/k8s/test/create-secret.sh      # Secret ecom-test/ecom-env (mots de passe aléatoires, rien d'affiché) + mot de passe du compte acceptance déposé dans Jenkins
+docker restart jenkins                      # crée le credential acceptance-password
+kubectl kustomize --load-restrictor LoadRestrictionsNone deploy/k8s/test | kubectl apply -f -
+```
+- Mêmes fichiers que `ecom` (`../infra/*.yaml`, `../apps/*.yaml`) sans l'observabilité, avec **PostgreSQL et MongoDB jetables** (emptyDir) : les tests n'écrivent jamais dans les bases cloud. Kafka, Redis, RabbitMQ et Keycloak sont propres au namespace (un Kafka partagé ferait consommer les commandes de test par le notification de prod).
+- Tous les Services en `ClusterIP`, sauf la gateway (**localhost:18080**) et Keycloak (**localhost:18088**) : les ports 8080 / 8088 appartiennent à `ecom`.
+- Keycloak de test avec `KC_HOSTNAME=http://localhost:8088` : l'`iss` des jetons reste celui attendu par `gateway-docker.yml`, même demandé sur 18088.
+- Job `keycloak-setup` (hook ArgoCD PostSync, idempotent, `kcadm.sh`) : client `ecom-tests` (password grant, **uniquement en test**), utilisateur `acceptance` (rôles `PRODUCT`, `USER`, `ORDER`) et compte admin de user-service.
+- Environ 7 Go de mémoire en plus ; lancer Newman à la main : voir « Comment vérifier ».
+
 ### Étape 4 : ArgoCD
 ```bash
 kubectl create namespace argocd
 kubectl apply -n argocd --server-side -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml   # --server-side : les CRD dépassent la limite du mode client
 kubectl -n argocd patch configmap argocd-cm --type merge --patch-file deploy/k8s/argocd/argocd-cm-patch.yaml
 kubectl -n argocd rollout restart deploy argocd-repo-server
-kubectl apply -n argocd -f deploy/k8s/argocd/infra.yaml -f deploy/k8s/argocd/apps.yaml
+kubectl -n argocd patch configmap argocd-rbac-cm --type merge --patch-file deploy/k8s/argocd/argocd-rbac-cm-patch.yaml
+kubectl apply -f deploy/k8s/argocd/argocd-server-lb.yaml                                              # UI et API : https://localhost:9443
+kubectl apply -n argocd -f deploy/k8s/argocd/infra.yaml -f deploy/k8s/argocd/apps.yaml -f deploy/k8s/argocd/test.yaml
 kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d   # mot de passe de « admin »
-kubectl -n argocd port-forward svc/argocd-server 9443:443                                              # UI : https://localhost:9443
+```
+Jeton d'API du compte `jenkins` (droits `get` et `sync` sur les Applications uniquement), transmis à Jenkins sans être affiché :
+```bash
+AP=$(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d)
+S=$(curl -sk -H 'Content-Type: application/json' https://localhost:9443/api/v1/session -d "{\"username\":\"admin\",\"password\":\"$AP\"}" | python -c "import sys,json; print(json.load(sys.stdin)['token'])")
+curl -sk -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer $S" https://localhost:9443/api/v1/account/jenkins/token -d '{"name":"jenkins"}' \
+  | python -c "import sys,json; sys.stdout.write(json.load(sys.stdin)['token'])" \
+  | docker exec -i jenkins sh -c 'mkdir -p /var/jenkins_home/.secrets && cat > /var/jenkins_home/.secrets/argocd-token'
+docker restart jenkins                                                                                 # crée le credential argocd-token
 ```
 Si le dépôt GitHub est privé : Settings → Repositories → *Connect repo* (HTTPS, PAT en lecture seule). ArgoCD interroge le dépôt toutes les 3 minutes : après le commit de Jenkins, le nouveau tag est déployé sans intervention (*Refresh* pour ne pas attendre).
 
@@ -1169,12 +1207,14 @@ Si le dépôt GitHub est privé : Settings → Repositories → *Connect repo* (
 | Quoi | Comment | Attendu |
 |---|---|---|
 | Outils CI | http://localhost:8090, http://localhost:9000, http://localhost:8025 | les trois pages répondent |
-| Pipeline vert | *Build Now* sur le job | 5 stages verts, 7 projets `ecom-*` dans SonarQube avec couverture, 7 tags `<sha>` sur Docker Hub, commit `ci: deploy … [skip ci]` sur GitHub, mail **SUCCESS** dans Mailpit |
+| Pipeline vert | *Build Now* sur le job | 8 stages verts, 7 projets `ecom-*` dans SonarQube avec couverture, 7 tags `<sha>` sur Docker Hub, commits `ci: deploy test …` puis `ci: deploy prod … [skip ci]` sur GitHub, rapport Newman dans *Test Result*, mail **SUCCESS** dans Mailpit |
 | Pipeline rouge | pousser un commit qui casse un test | mail **FAILURE** avec le journal joint, aucune image poussée, aucun commit de déploiement |
+| Acceptation bloquante | casser une assertion de `acceptance/ecom.postman_collection.json` | stage 7 rouge, `ecom-test` a le nouveau tag, `ecom` garde l'ancien |
+| Newman à la main | `P=$(kubectl -n ecom-test get secret ecom-env -o jsonpath='{.data.ACCEPTANCE_PASSWORD}' \| base64 -d)` puis `docker run --rm -v "$(pwd -W)/acceptance:/etc/newman" postman/newman:6-alpine run ecom.postman_collection.json --env-var gateway=http://host.docker.internal:18080 --env-var keycloak=http://host.docker.internal:18088 --env-var "password=$P" --delay-request 1100` (Git Bash : `MSYS_NO_PATHCONV=1`) | 7 requêtes, 9 assertions vertes ; la commande arrive dans les logs du notification de `ecom-test` uniquement |
 | Cluster | `kubectl -n ecom get pods` | tous `Running` et `READY 1/1` |
 | Gateway | `curl -i localhost:8080/actuator/health/readiness` puis `curl -i localhost:8080/products` | 200, puis 401 sans jeton |
 | Déploiement du tag | `kubectl -n ecom get deploy product -o jsonpath='{..image}'` | `soffiane/product:<sha du dernier build>` |
-| ArgoCD | UI https://localhost:9443 | `ecom-infra` et `ecom-apps` *Synced* / *Healthy* |
+| ArgoCD | UI https://localhost:9443 | `ecom-infra`, `ecom-apps` et `ecom-test` *Synced* / *Healthy* |
 | Observabilité | Grafana http://localhost:3000 → Explore → Loki `{namespace="ecom"}` ; Prometheus http://localhost:9090/targets | logs des pods ; cibles `product:8081`… UP (`host.docker.internal` DOWN, normal) |
 
 Limites connues : Poll SCM (jusqu'à 2 min de délai, pas de webhook vers localhost) ; les 7 modules sont reconstruits à chaque push ; Jenkins tourne en root avec le socket Docker (local uniquement) ; SonarQube sur sa base H2 intégrée (non migrable) ; bases de données toujours dans le cloud (Secret `ecom-env`) ; un seul réplica par composant ; pas de scan de vulnérabilités (Trivy / OWASP).

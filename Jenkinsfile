@@ -1,36 +1,72 @@
-// Pipeline CI/CD : tests -> SonarQube (quality gate) -> images Jib taguées par commit -> manifests Kubernetes (ArgoCD déploie) -> mail
+// Pipeline CI/CD : build -> tests -> SonarQube -> image Jib -> déploiement ecom-test (ArgoCD) -> tests Newman
+// -> déploiement ecom (ArgoCD). Les deux déploiements sont des commits du tag dans Git (GitOps), jamais un kubectl.
 def MODULES = ['config-server', 'eureka', 'gateway', 'product', 'user', 'order', 'notification']
+
+// commit du tag dans le kustomization d'un environnement ; ArgoCD le déploie
+def gitopsDeploy(String kustomization, String envName) {
+    withEnv(["KFILE=${kustomization}", "ENV_NAME=${envName}"]) {
+        withCredentials([usernamePassword(credentialsId: 'github', usernameVariable: 'GIT_USER', passwordVariable: 'GIT_TOKEN')]) {
+            sh '''
+                sed -i "s/newTag: .*/newTag: $SHORT_SHA/" "$KFILE"
+                git config user.name "jenkins"
+                git config user.email "jenkins@ecom.local"
+                git add "$KFILE"
+                git commit -m "ci: deploy $ENV_NAME $SHORT_SHA [skip ci]"
+                git push "https://$GIT_USER:$GIT_TOKEN@github.com/soffiane/ecom-microservices.git" HEAD:master
+            '''
+        }
+    }
+}
+
+// attend qu'ArgoCD ait synchronisé le nouveau commit et que tous les pods soient prêts
+def argocdWait(String app) {
+    withCredentials([string(credentialsId: 'argocd-token', variable: 'ARGOCD_AUTH_TOKEN')]) {
+        withEnv(["APP=${app}", 'ARGOCD_SERVER=host.docker.internal:9443', 'ARGOCD_OPTS=--insecure --grpc-web']) {
+            sh 'argocd app get "$APP" --hard-refresh > /dev/null && argocd app wait "$APP" --sync --health --timeout 900'
+        }
+    }
+}
 
 pipeline {
     agent any
-    options { disableConcurrentBuilds() }
-    // un webhook GitHub ne peut pas joindre un Jenkins local : on interroge le repo toutes les 2 minutes
+    options {
+        disableConcurrentBuilds()
+        skipDefaultCheckout()
+    }
+    // un webhook GitHub ne peut pas joindre un Jenkins local : on interroge le dépôt toutes les 2 minutes
     triggers { pollSCM('H/2 * * * *') }
 
     stages {
-        stage('Init') {
+        stage('1. Checkout') {
             steps {
+                checkout scm
                 script {
                     env.SHORT_SHA = sh(returnStdout: true, script: 'git rev-parse --short=7 HEAD').trim()
-                    // le commit de déploiement poussé par ce pipeline ne doit pas relancer le pipeline (boucle)
+                    // les commits de déploiement poussés par ce pipeline ne le relancent pas (boucle)
                     env.SKIP_CI = sh(returnStdout: true, script: 'git log -1 --pretty=%s').contains('[skip ci]') ? 'true' : 'false'
                 }
             }
         }
 
-        stage('Build & tests') {
+        stage('2. Build') {
             when { environment name: 'SKIP_CI', value: 'false' }
             steps {
-                script {
-                    MODULES.each { m -> dir(m) { sh 'sh ./mvnw -B verify' } }
-                }
+                script { MODULES.each { m -> dir(m) { sh 'sh ./mvnw -B compile' } } }
+            }
+        }
+
+        // tests unitaires (JUnit 5 + Mockito) et d'intégration (Testcontainers) ; JaCoCo pour SonarQube
+        stage('3. Tests') {
+            when { environment name: 'SKIP_CI', value: 'false' }
+            steps {
+                script { MODULES.each { m -> dir(m) { sh 'sh ./mvnw -B verify' } } }
             }
             post {
                 always { junit allowEmptyResults: true, testResults: '*/target/surefire-reports/*.xml' }
             }
         }
 
-        stage('SonarQube') {
+        stage('4. SonarQube') {
             when { environment name: 'SKIP_CI', value: 'false' }
             steps {
                 script {
@@ -38,14 +74,15 @@ pipeline {
                         withSonarQubeEnv('sonarqube') {
                             dir(m) { sh "sh ./mvnw -B org.sonarsource.scanner.maven:sonar-maven-plugin:sonar -Dsonar.projectKey=ecom-${m} -Dsonar.projectName=ecom-${m}" }
                         }
-                        // attend le webhook SonarQube -> Jenkins ; échec du quality gate = pipeline en échec
+                        // attend le webhook SonarQube -> Jenkins ; quality gate rouge = pipeline en échec
                         timeout(time: 10, unit: 'MINUTES') { waitForQualityGate abortPipeline: true }
                     }
                 }
             }
         }
 
-        stage('Images') {
+        // livrable = l'image (Jib la construit depuis les classes, sans passer par le jar), taguée par commit
+        stage('5. Image') {
             when { environment name: 'SKIP_CI', value: 'false' }
             steps {
                 withCredentials([usernamePassword(credentialsId: 'dockerhub', usernameVariable: 'DOCKER_USER', passwordVariable: 'DOCKER_PASS')]) {
@@ -57,19 +94,40 @@ pipeline {
             }
         }
 
-        stage('Deploy (GitOps)') {
+        stage('6. Déploiement de test') {
             when { environment name: 'SKIP_CI', value: 'false' }
             steps {
-                withCredentials([usernamePassword(credentialsId: 'github', usernameVariable: 'GIT_USER', passwordVariable: 'GIT_TOKEN')]) {
+                gitopsDeploy('deploy/k8s/test/kustomization.yaml', 'test')
+                argocdWait('ecom-test')
+            }
+        }
+
+        stage("7. Tests d'acceptation") {
+            when { environment name: 'SKIP_CI', value: 'false' }
+            steps {
+                withCredentials([string(credentialsId: 'acceptance-password', variable: 'ACCEPTANCE_PASSWORD')]) {
+                    // Newman tourne sur le démon Docker de l'hôte : --volumes-from donne accès au workspace de Jenkins
                     sh '''
-                        sed -i "s/newTag: .*/newTag: $SHORT_SHA/" deploy/k8s/apps/kustomization.yaml
-                        git config user.name "jenkins"
-                        git config user.email "jenkins@ecom.local"
-                        git add deploy/k8s/apps/kustomization.yaml
-                        git commit -m "ci: deploy $SHORT_SHA [skip ci]"
-                        git push "https://$GIT_USER:$GIT_TOKEN@github.com/soffiane/ecom-microservices.git" HEAD:master
+                        docker run --rm --volumes-from jenkins -w "$WORKSPACE/acceptance" postman/newman:6-alpine \
+                          run ecom.postman_collection.json \
+                          --env-var gateway=http://host.docker.internal:18080 \
+                          --env-var keycloak=http://host.docker.internal:18088 \
+                          --env-var "password=$ACCEPTANCE_PASSWORD" \
+                          --delay-request 1100 \
+                          --reporters cli,junit --reporter-junit-export newman.xml
                     '''
                 }
+            }
+            post {
+                always { junit allowEmptyResults: true, testResults: 'acceptance/newman.xml' }
+            }
+        }
+
+        stage('8. Déploiement en production') {
+            when { environment name: 'SKIP_CI', value: 'false' }
+            steps {
+                gitopsDeploy('deploy/k8s/apps/kustomization.yaml', 'prod')
+                argocdWait('ecom-apps')
             }
         }
     }

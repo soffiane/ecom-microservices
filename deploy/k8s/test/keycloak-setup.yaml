@@ -1,0 +1,48 @@
+# Comptes absents de l'export du realm : client ecom-tests (password grant, test uniquement), utilisateur acceptance
+# (rôles PRODUCT, USER, ORDER) et compte admin de user-service. Rejoué après chaque sync ArgoCD (idempotent).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: keycloak-setup
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 20
+  template:
+    spec:
+      restartPolicy: OnFailure
+      enableServiceLinks: false
+      containers:
+        - name: kcadm
+          image: quay.io/keycloak/keycloak:26.8.2
+          command: [/bin/bash, -c]
+          args:
+            - |
+              set -e
+              kc() { /opt/keycloak/bin/kcadm.sh "$@" --config /tmp/kcadm.config; }
+              until kc config credentials --server http://keycloak:8080 --realm master --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD"; do sleep 5; done
+              R=ecom-app
+              kc get clients -r $R -q clientId=ecom-tests --fields id | grep -q '"id"' \
+                || kc create clients -r $R -s clientId=ecom-tests -s publicClient=true -s directAccessGrantsEnabled=true -s standardFlowEnabled=false
+              user() {
+                kc get users -r $R -q username="$1" -q exact=true --fields id | grep -q '"id"' \
+                  || kc create users -r $R -s username="$1" -s enabled=true -s email="$1@ecom.local" -s emailVerified=true -s firstName="$1" -s lastName=test
+                kc set-password -r $R --username "$1" --new-password "$2"
+              }
+              user acceptance "$ACCEPTANCE_PASSWORD"
+              kc add-roles -r $R --uusername acceptance --cclientid oauth2-pkce --rolename PRODUCT --rolename USER --rolename ORDER
+              user "$KEYCLOAK_ADMIN_USERNAME" "$KEYCLOAK_ADMIN_PASSWORD"
+              kc add-roles -r $R --uusername "$KEYCLOAK_ADMIN_USERNAME" --cclientid realm-management --rolename manage-users --rolename view-users --rolename query-users --rolename view-clients
+              echo "Keycloak setup done"
+          env:
+            - name: KC_BOOTSTRAP_ADMIN_USERNAME
+              valueFrom: { secretKeyRef: { name: ecom-env, key: KC_BOOTSTRAP_ADMIN_USERNAME } }
+            - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: ecom-env, key: KC_BOOTSTRAP_ADMIN_PASSWORD } }
+            - name: KEYCLOAK_ADMIN_USERNAME
+              valueFrom: { secretKeyRef: { name: ecom-env, key: KEYCLOAK_ADMIN_USERNAME } }
+            - name: KEYCLOAK_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: ecom-env, key: KEYCLOAK_ADMIN_PASSWORD } }
+            - name: ACCEPTANCE_PASSWORD
+              valueFrom: { secretKeyRef: { name: ecom-env, key: ACCEPTANCE_PASSWORD } }

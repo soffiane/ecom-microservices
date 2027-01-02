@@ -1,0 +1,280 @@
+{
+  "info": {
+    "name": "ecom acceptance",
+    "description": "Tests d'acceptation de l'API par la gateway (environnement ecom-test). Lancés par le Jenkinsfile avec Newman ; --delay-request 1100 à cause du rate limiter de /products (1 requête/s).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "Jeton Keycloak (compte acceptance)",
+      "request": {
+        "method": "POST",
+        "url": "{{keycloak}}/realms/ecom-app/protocol/openid-connect/token",
+        "header": [],
+        "auth": {
+          "type": "noauth"
+        },
+        "body": {
+          "mode": "urlencoded",
+          "urlencoded": [
+            {
+              "key": "grant_type",
+              "value": "password"
+            },
+            {
+              "key": "client_id",
+              "value": "ecom-tests"
+            },
+            {
+              "key": "username",
+              "value": "acceptance"
+            },
+            {
+              "key": "password",
+              "value": "{{password}}"
+            }
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"200 : jeton obtenu\", () => pm.response.to.have.status(200));",
+              "pm.collectionVariables.set(\"token\", pm.response.json().access_token);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Produits sans jeton",
+      "request": {
+        "method": "GET",
+        "url": "{{gateway}}/products",
+        "header": [],
+        "auth": {
+          "type": "noauth"
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"401 : la gateway exige un jeton\", () => pm.response.to.have.status(401));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Créer un produit",
+      "request": {
+        "method": "POST",
+        "url": "{{gateway}}/products",
+        "header": [],
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"name\": \"Produit acceptance {{$timestamp}}\",\n  \"description\": \"Cr\\u00e9\\u00e9 par les tests Newman\",\n  \"price\": 10.5,\n  \"category\": \"tests\",\n  \"stock\": 5\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"201 : produit créé\", () => pm.response.to.have.status(201));",
+              "pm.collectionVariables.set(\"productId\", pm.response.json().id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Lire le produit",
+      "request": {
+        "method": "GET",
+        "url": "{{gateway}}/products/{{productId}}",
+        "header": [],
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"200 : produit retrouvé\", () => pm.response.to.have.status(200));",
+              "pm.test(\"même identifiant\", () => pm.expect(pm.response.json().id).to.eql(pm.collectionVariables.get(\"productId\")));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Inscription d'un utilisateur",
+      "request": {
+        "method": "POST",
+        "url": "{{gateway}}/users",
+        "header": [],
+        "auth": {
+          "type": "noauth"
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"username\": \"acc{{$timestamp}}\",\n  \"password\": \"Acc-{{$guid}}\",\n  \"firstName\": \"Acceptance\",\n  \"lastName\": \"Tests\",\n  \"email\": \"acc{{$timestamp}}@ecom.local\",\n  \"phone\": \"0600000000\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"201 : compte créé dans Keycloak et MongoDB\", () => pm.response.to.have.status(201));",
+              "pm.collectionVariables.set(\"userId\", pm.response.json().id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Ajouter au panier",
+      "request": {
+        "method": "POST",
+        "url": "{{gateway}}/cart",
+        "header": [
+          {
+            "key": "X-User-ID",
+            "value": "{{userId}}"
+          }
+        ],
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"productId\": \"{{productId}}\",\n  \"quantity\": 2\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"201 : article ajouté\", () => pm.response.to.have.status(201));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Passer la commande",
+      "request": {
+        "method": "POST",
+        "url": "{{gateway}}/orders",
+        "header": [
+          {
+            "key": "X-User-ID",
+            "value": "{{userId}}"
+          }
+        ],
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"201 : commande créée\", () => pm.response.to.have.status(201));",
+              "pm.test(\"total = 2 x 10.50\", () => pm.expect(Number(pm.response.json().totalAmount)).to.eql(21));"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "variable": [
+    {
+      "key": "gateway",
+      "value": "http://localhost:18080"
+    },
+    {
+      "key": "keycloak",
+      "value": "http://localhost:18088"
+    },
+    {
+      "key": "password",
+      "value": ""
+    },
+    {
+      "key": "token",
+      "value": ""
+    },
+    {
+      "key": "productId",
+      "value": ""
+    },
+    {
+      "key": "userId",
+      "value": ""
+    }
+  ]
+}
