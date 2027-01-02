@@ -1,7 +1,9 @@
 # kubectl -n argocd patch configmap argocd-rbac-cm --type merge --patch-file deploy/k8s/argocd/argocd-rbac-cm-patch.yaml
-# Jenkins peut lire et synchroniser les Applications, rien d'autre
+# Jenkins peut lire et synchroniser les Applications (et lire leur projet), rien d'autre
 data:
   policy.csv: |
     p, role:jenkins, applications, get, default/*, allow
     p, role:jenkins, applications, sync, default/*, allow
+    # argocd app get lit aussi le projet de l'Application
+    p, role:jenkins, projects, get, default, allow
     g, jenkins, role:jenkins

@@ -11,7 +11,8 @@ def gitopsDeploy(String kustomization, String envName) {
                 git config user.name "jenkins"
                 git config user.email "jenkins@ecom.local"
                 git add "$KFILE"
-                git commit -m "ci: deploy $ENV_NAME $SHORT_SHA [skip ci]"
+                # rien à committer si ce tag est déjà déployé (build relancé sur le même commit)
+                git diff --cached --quiet || git commit -m "ci: deploy $ENV_NAME $SHORT_SHA [skip ci]"
                 # identifiants passés par un credential helper, jamais dans l'URL (un @ ou un : dans la valeur casserait l'URL)
                 git -c credential.helper='!f() { echo "username=$GIT_USER"; echo "password=$GIT_TOKEN"; }; f' push https://github.com/soffiane/ecom-microservices.git HEAD:master
             '''
