@@ -1,5 +1,6 @@
 # Environnement de test (namespace ecom-test) : mêmes manifests que ecom, sans observabilité, avec des bases locales jetables.
-# newTag est réécrit par le Jenkinsfile (stage « Déploiement de test ») ; la prod (deploy/k8s/apps) ne reçoit le tag qu'après les tests Newman.
+# newTag est réécrit par le Jenkinsfile (stage 6) sur la branche deploy, suivie par ArgoCD ; sur master il ne bouge pas.
+# La prod (deploy/k8s/apps) ne reçoit le tag qu'après les tests Newman.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: ecom-test

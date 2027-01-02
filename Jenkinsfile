@@ -1,23 +1,26 @@
 // Pipeline CI/CD : build -> tests -> SonarQube -> image Jib -> déploiement ecom-test (ArgoCD) -> tests Newman
-// -> déploiement ecom (ArgoCD). Les deux déploiements sont des commits du tag dans Git (GitOps), jamais un kubectl.
+// -> déploiement ecom (ArgoCD). Les deux déploiements sont des commits du tag sur la branche deploy (GitOps), jamais un kubectl.
 def MODULES = ['config-server', 'eureka', 'gateway', 'product', 'user', 'order', 'notification']
 
-// commit du tag dans le kustomization d'un environnement ; ArgoCD le déploie
+// GitOps sur la branche deploy (suivie par ArgoCD, jamais par Jenkins : ces commits ne relancent pas le pipeline) :
+// y fusionne le commit construit, réécrit le tag de l'environnement et pousse ; ArgoCD le déploie
 def gitopsDeploy(String kustomization, String envName) {
     withEnv(["KFILE=${kustomization}", "ENV_NAME=${envName}"]) {
         // jeton fourni à git par la liaison gitUsernamePassword (GIT_ASKPASS), jamais dans l'URL ni dans la commande
         withCredentials([gitUsernamePassword(credentialsId: 'github', gitToolName: 'Default')]) {
             sh '''
-                # guillemets : un sha comme 4500e39 serait lu par YAML comme un nombre (4500×10^39) et Kustomize le refuse
-                sed -i "s/newTag: .*/newTag: \\"$SHORT_SHA\\"/" "$KFILE"
                 git config user.name "jenkins"
                 git config user.email "jenkins@ecom.local"
+                git fetch -q https://github.com/soffiane/ecom-microservices.git deploy
+                git checkout -q -B deploy FETCH_HEAD
+                # apporte les changements de master (code, manifests) ; no-op au 2e appel (prod)
+                git merge -q --no-edit -m "ci: merge master $SHORT_SHA" "$GIT_SHA"
+                # guillemets : un sha comme 4500e39 serait lu par YAML comme un nombre (4500×10^39) et Kustomize le refuse
+                sed -i "s/newTag: .*/newTag: \\"$SHORT_SHA\\"/" "$KFILE"
                 git add "$KFILE"
                 # rien à committer si ce tag est déjà déployé (build relancé sur le même commit)
-                git diff --cached --quiet || git commit -m "ci: deploy $ENV_NAME $SHORT_SHA [skip ci]"
-                # rebase sur master (dépôt public : pas de jeton) : un commit poussé pendant le build ne fait plus échouer le push
-                git pull --rebase -q https://github.com/soffiane/ecom-microservices.git master
-                git push https://github.com/soffiane/ecom-microservices.git HEAD:master
+                git diff --cached --quiet || git commit -q -m "ci: deploy $ENV_NAME $SHORT_SHA"
+                git push -q https://github.com/soffiane/ecom-microservices.git HEAD:deploy
             '''
         }
     }
@@ -45,12 +48,10 @@ pipeline {
         stage('1. Checkout') {
             steps {
                 checkout scm
-                // filet de sécurité : normalement le Poll SCM ignore déjà les commits [skip ci] (MessageExclusion du job).
-                // deleteBuild: false, sinon le build supprimé n'enregistre pas le commit vu et le sondage relance en boucle
-                scmSkip(deleteBuild: false, skipPattern: '.*\\[skip ci\\].*')
                 script {
-                    env.SHORT_SHA = sh(returnStdout: true, script: 'git rev-parse --short=7 HEAD').trim()
-                    // les commits de déploiement poussés par ce pipeline ne le relancent pas (boucle)
+                    env.GIT_SHA = sh(returnStdout: true, script: 'git rev-parse HEAD').trim()
+                    env.SHORT_SHA = env.GIT_SHA.take(7)
+                    // commit [skip ci] sur master (ex. documentation) : aucun stage n'est exécuté
                     env.SKIP_CI = sh(returnStdout: true, script: 'git log -1 --pretty=%s').contains('[skip ci]') ? 'true' : 'false'
                 }
             }

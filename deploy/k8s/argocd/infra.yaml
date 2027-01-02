@@ -1,4 +1,5 @@
-# kubectl apply -n argocd -f deploy/k8s/argocd/infra.yaml : ArgoCD suit deploy/k8s/infra sur master et synchronise seul
+# kubectl apply -n argocd -f deploy/k8s/argocd/infra.yaml : ArgoCD suit deploy/k8s/infra sur la branche deploy
+# (écrite par le pipeline Jenkins, jamais à la main) et synchronise seul
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -8,7 +9,7 @@ spec:
   project: default
   source:
     repoURL: https://github.com/soffiane/ecom-microservices.git
-    targetRevision: master
+    targetRevision: deploy
     path: deploy/k8s/infra
   destination:
     server: https://kubernetes.default.svc

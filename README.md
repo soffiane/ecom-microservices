@@ -1181,7 +1181,7 @@ Kustomize est intégré à `kubectl` et à ArgoCD. Un dossier qui contient un `k
 | `resources` | la liste des manifests à inclure | `product.yaml`, `../infra/kafka.yaml` |
 | `configMapGenerator` | fabrique un ConfigMap à partir de fichiers du dépôt ; son nom reçoit un suffixe calculé sur le contenu (`config-server-config-6h9m447mbd`), donc modifier un fichier remplace le ConfigMap et **redémarre** les pods qui l'utilisent | les 8 `*.yml` du config-server |
 | `patches` | modifications appliquées par-dessus les manifests, sans les recopier | en test : Services en ClusterIP, gateway sur 18080 |
-| `images` + `newTag` | le tag d'image à utiliser pour chaque image, **la seule ligne que Jenkins modifie** | `soffiane/product` → `46acfd1` |
+| `images` + `newTag` | le tag d'image à utiliser pour chaque image, **la seule ligne que Jenkins modifie** (sur la branche `deploy` : sur master, ce tag ne bouge pas) | `soffiane/product` → `46acfd1` |
 
 Les trois dossiers :
 - `deploy/k8s/infra/` : Kafka, Redis, RabbitMQ, Keycloak, observabilité (namespace `ecom`) ;
@@ -1198,7 +1198,7 @@ metadata:
 spec:
   source:
     repoURL: https://github.com/soffiane/ecom-microservices.git
-    targetRevision: master       # la branche suivie
+    targetRevision: deploy       # la branche suivie (écrite par le pipeline, pas master)
     path: deploy/k8s/apps        # le dossier (avec son kustomization.yaml)
   destination:
     namespace: ecom              # où déployer
@@ -1336,9 +1336,9 @@ Les 3 Applications ont `automated` (déploie dès que Git change), `prune` (supp
 
 **Comment ça s'enchaîne à chaque push**
 1. Jenkins compile, teste, analyse (SonarQube) et pousse les images `soffiane/<module>:<sha>`.
-2. Il change le `newTag` de `test/kustomization.yaml`, commite, pousse ; ArgoCD déploie `ecom-test`.
+2. Sur la branche `deploy`, il fusionne le commit construit, change le `newTag` de `test/kustomization.yaml`, commite, pousse ; ArgoCD déploie `ecom-test`.
 3. Newman teste la gateway de test.
-4. Si tout passe, Jenkins change le `newTag` de `apps/kustomization.yaml` ; ArgoCD déploie `ecom`.
+4. Si tout passe, Jenkins change le `newTag` de `apps/kustomization.yaml` sur `deploy` ; ArgoCD déploie `ecom`.
 5. Mail de résultat dans Mailpit.
 
 #### Commandes kubectl utiles
@@ -1498,9 +1498,9 @@ Sans le webhook, `waitForQualityGate` attend jusqu'au timeout (10 min). Changer 
 | 3. Tests | `sh ./mvnw -B verify` : tests unitaires (JUnit 5, Mockito) et d'intégration (Testcontainers), couverture JaCoCo ; rapports publiés par le plugin JUnit | un test échoue |
 | 4. SonarQube | `sonar-maven-plugin:sonar`, projet `ecom-<module>`, puis `waitForQualityGate abortPipeline: true` | quality gate rouge |
 | 5. Image | `jib:build -Djib.to.tags=$SHORT_SHA` : `soffiane/<module>:latest` et `:<sha>` sur Docker Hub. C'est le livrable : Jib part des classes, pas du jar | push refusé (PAT) |
-| 6. Déploiement de test | `newTag: <sha>` dans `deploy/k8s/test/kustomization.yaml`, commit `ci: deploy test <sha> [skip ci]`, push ; `argocd app wait ecom-test --sync --health` | pods pas prêts en 15 min |
+| 6. Déploiement de test | sur la branche `deploy` : fusion du commit construit (`ci: merge master <sha>`), `newTag: "<sha>"` dans `deploy/k8s/test/kustomization.yaml`, commit `ci: deploy test <sha>`, push ; `argocd app wait ecom-test --sync --health` | pods pas prêts en 15 min |
 | 7. Tests d'acceptation | attente que la gateway de test route vers product, user et order (au plus 3 min chacun), puis Newman (`postman/newman`, lancé par le socket Docker) sur `host.docker.internal:18080`, rapport JUnit publié | une assertion échoue : **la production n'est pas touchée** |
-| 8. Déploiement en production | même commit sur `deploy/k8s/apps/kustomization.yaml`, `argocd app wait ecom-apps` | pods pas prêts en 15 min |
+| 8. Déploiement en production | même chose sur `deploy/k8s/apps/kustomization.yaml` (branche `deploy`), `argocd app wait ecom-apps` | pods pas prêts en 15 min |
 | post | `emailext` vers `dev@ecom.local` : résultat, commit, lien ; journal joint en cas d'échec | — |
 
 Pourquoi pas le plugin Maven Integration, Helm ni Kubernetes Continuous Deploy : le premier sert aux jobs « Maven project » (déconseillés au profit de Pipeline), le dépôt utilise déjà Kustomize (compris nativement par ArgoCD), et le plugin Kubernetes CD est abandonné ; surtout, **ArgoCD déploie les deux environnements**, Jenkins ne fait que promouvoir le tag par des commits. Selenium / Cypress testent une interface web : il n'y en a pas encore, d'où Newman pour l'API.
@@ -1533,7 +1533,11 @@ Résultat : 7 images `soffiane/<module>:46acfd1` sur Docker Hub, commits `ci: de
 | échec sans raison apparente | lire le journal : build → *Console Output*, ou `kubectl describe pod` / `kubectl logs` dans le namespace concerné | — |
 
 
-`[skip ci]` empêche la boucle : le Poll SCM de Jenkins ignore les commits qui contiennent ce marqueur, donc le commit de déploiement ne relance aucun build.
+**Branche `deploy`** : Jenkins ne surveille que master et écrit ses commits de déploiement sur `deploy`, la branche suivie par les trois Applications ArgoCD. Un `git push` sur master donne donc un build et un seul (pas de build parasite pour les commits du pipeline). Conséquences :
+- sur master, les `newTag` ne changent plus : la version déployée se lit sur `deploy` (`git show origin/deploy:deploy/k8s/apps/kustomization.yaml`), dans ArgoCD ou avec `kubectl get deploy -n ecom -o custom-columns=…` ;
+- un changement de manifest fait sur master n'est appliqué qu'au build suivant, quand le stage 6 fusionne master dans `deploy` — et il part alors **en même temps** en test et en prod (les deux environnements lisent les mêmes fichiers) : seuls les tags d'image attendent Newman ;
+- ne jamais modifier `deploy` à la main : la fusion du build suivant pourrait entrer en conflit (stage 6 en échec) ;
+- `[skip ci]` dans un commit de master (documentation) saute tous les stages et le mail.
 
 ### Étape 3 : premier déploiement Kubernetes (sans ArgoCD, pour valider)
 ```bash

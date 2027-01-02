@@ -5,7 +5,6 @@ import com.cloudbees.plugins.credentials.SystemCredentialsProvider
 import com.cloudbees.plugins.credentials.domains.Domain
 import hudson.plugins.git.BranchSpec
 import hudson.plugins.git.GitSCM
-import hudson.plugins.git.extensions.impl.MessageExclusion
 import hudson.plugins.sonar.SonarGlobalConfiguration
 import hudson.plugins.sonar.SonarInstallation
 import hudson.tasks.Mailer
@@ -53,9 +52,8 @@ emailExt.getMailAccount().setSmtpPort('1025')
 emailExt.save()
 
 // job Pipeline lu depuis le Jenkinsfile du dépôt (public : pas d'identifiant pour le checkout) ; redéfini à chaque démarrage
-// MessageExclusion : le Poll SCM ignore les commits [skip ci] (aucun build créé) ; scmSkip dans le Jenkinsfile en filet de sécurité
-def scm = new GitSCM(GitSCM.createRepoList('https://github.com/soffiane/ecom-microservices.git', null), [new BranchSpec('*/master')], null, null,
-        [new MessageExclusion('(?s).*\\[skip ci\\].*')])
+// seule master est surveillée : les commits du pipeline vont sur la branche deploy et ne relancent donc rien
+def scm = new GitSCM(GitSCM.createRepoList('https://github.com/soffiane/ecom-microservices.git', null), [new BranchSpec('*/master')], null, null, [])
 def job = jenkins.getItem('ecom-microservices') ?: jenkins.createProject(WorkflowJob, 'ecom-microservices')
 job.setDefinition(new CpsScmFlowDefinition(scm, 'Jenkinsfile'))
 job.save()
